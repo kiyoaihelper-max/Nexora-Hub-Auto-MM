@@ -108,6 +108,7 @@ async function sweepStale(ctx, channel, d, keepId) {
   for (const x of recent.values()) {
     if (x.id === keepId || x.author?.id !== botId || !x.components?.length) continue;
     const j = JSON.stringify(x.components.map((c) => c.toJSON?.() ?? c));
+    if (j.includes(`nx:am-closeyes:`)) continue; // a pending close request stays until the other trader answers
     if (j.includes(`nx:am-`) && j.includes(`:${d.id}`)) await x.delete?.().catch(() => {});
   }
 }
@@ -349,7 +350,10 @@ export async function closeDeal(i, ctx, id, { staffCan }) {
     if (!d.party_b) { if (d.party_a === i.user.id) return performClose(i, ctx, d, true); throw new UserError('Add the other trader first, or ask staff to close this room.'); } // the creator can cancel alone before anyone joined
     const req = ctx.db.prepare('SELECT * FROM close_req WHERE deal_id=?').get(id);
     if (req && req.requested_by !== i.user.id) return performClose(i, ctx, d, true); // the other trader pressed Close too: that is agreement
-    if (req) throw new UserError('You already asked to close. The other trader must agree.');
+    if (req) { // the requester pressed Cancel again (the next step may have replaced the request message): send a fresh request instead of refusing
+      if (req.message_id) { const old = await i.channel.messages?.fetch?.(req.message_id).catch(() => null); await old?.delete?.().catch(() => {}); }
+      ctx.db.prepare('DELETE FROM close_req WHERE deal_id=?').run(id);
+    }
     ctx.db.prepare('INSERT INTO close_req(deal_id, requested_by, created_at) VALUES(?,?,?)').run(id, i.user.id, new Date().toISOString());
     audit(ctx.db, { actor: i.user.id, action: 'close.requested', dealId: id, detail: {} });
     const o = other(d, i.user.id);

@@ -251,7 +251,12 @@ test('close button: cancels unfunded deal and saves transcript; blocked once fun
   const ctx = setup(); const id = await runToRoom(ctx);
   const out = await click(ctx, RND, `nx:am-close:${id}`); assert.match(text(out), /Only the traders and staff/);
   const ask = await click(ctx, B, `nx:am-close:${id}`); assert.match(text(ask), /Close request sent/); assert.equal(ctx.deals.get(id).status, 'awaiting_provider', 'one trader cannot close alone');
-  assert.match(text(await click(ctx, B, `nx:am-close:${id}`)), /already asked/); assert.match(text(await click(ctx, B, `nx:am-closeyes:${id}`)), /already asked/);
+  // pressing Cancel again (the request message may be gone after the next step) sends a fresh request and keeps exactly one open
+  const room = ctx.chans.get(ctx.room); const reqMsgs = () => [...room.msgs.values()].filter((m) => JSON.stringify((m.components ?? []).map((c) => c.toJSON?.() ?? c)).includes('am-closeyes')).length;
+  assert.equal(reqMsgs(), 1); await room.msgs.get(ctx.db.prepare('SELECT message_id FROM close_req').get().message_id).delete(); assert.equal(reqMsgs(), 0, 'request message lost');
+  assert.match(text(await click(ctx, B, `nx:am-close:${id}`)), /Close request sent/); assert.equal(reqMsgs(), 1); assert.equal(ctx.db.prepare('SELECT COUNT(*) n FROM close_req').get().n, 1);
+  assert.match(text(await click(ctx, B, `nx:am-close:${id}`)), /Close request sent/); assert.equal(reqMsgs(), 1, 'never two open requests');
+  assert.match(text(await click(ctx, B, `nx:am-closeyes:${id}`)), /already asked/);
   assert.match(text(await click(ctx, RND, `nx:am-closeyes:${id}`)), /Only the two traders/);
   await click(ctx, A, `nx:am-closeno:${id}`); assert.equal(ctx.db.prepare('SELECT COUNT(*) n FROM close_req').get().n, 0, 'declined');
   await click(ctx, B, `nx:am-close:${id}`); const ok = await click(ctx, A, `nx:am-closeyes:${id}`); assert.match(text(ok), /Deal closed/);
