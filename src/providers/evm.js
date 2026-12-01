@@ -41,7 +41,7 @@ export function makeRpc(urls, chainId) {
     nonce: (a) => any((p) => p.getTransactionCount(a, 'pending')),
     code: (a) => any((p) => p.getCode(a)),
     broadcast: (hex) => any(async (p) => (await p.broadcastTransaction(hex)).hash),
-    status: (h) => any(async (p) => { const r = await p.getTransactionReceipt(h); return r ? { mined: true, success: r.status === 1 } : { mined: false }; }),
+    status: (h) => any(async (p) => { const r = await p.getTransactionReceipt(h); return r ? { mined: true, success: r.status === 1, confirmations: await r.confirmations() } : { mined: false }; }),
     findTransfer: async (token, addr, fromBlock) => { try { const logs = await any((p) => p.getLogs({ address: token, topics: [TRANSFER_TOPIC, null, zeroPadValue(addr, 32)], fromBlock, toBlock: 'latest' })); return logs.at(-1)?.transactionHash ?? null; } catch { return null; } },
   };
 }
@@ -154,7 +154,8 @@ export class EvmWallet {
       log.error('evm payout transaction reverted', { deal: d.id, hashes });
       return;
     }
-    if (st.every((s) => s.mined)) emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address });
+    const need = this.cfg.ltc.payoutConfirmations; // the same policy as LTC and SOL; a backend that reports no depth counts as met
+    if (st.every((s) => s.mined && (s.confirmations ?? Infinity) >= need)) emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address });
   }
 
   async #signSend(node, rpc, chainId, { to, value = 0n, data = '0x', gasLimit, gasPrice, nonce }) {
@@ -183,6 +184,7 @@ export class EvmWallet {
       if (!m.token && (await rpc.code(d.payout_address)) !== '0x') throw new Error('The payout address is a smart contract. Ask the receiver for a normal wallet address.');
       const txs = feeUnits > 0n ? 2n : 1n;
       let nonce = await rpc.nonce(d.pay_address); const sent = [];
+      const keep = (h) => { sent.push(h); this.db.prepare("UPDATE xwallet SET payout_txid=?, payout_extra=? WHERE family='evm' AND deal_id=?").run(sent[0], JSON.stringify(sent.slice(1)), d.id); return h; }; // every leg is recorded the moment it is sent
       let toReceiver;
       if (m.token) {
         const need = txs * TOKEN_GAS * gasPrice; const have = await rpc.balance(d.pay_address, 'latest');
@@ -192,16 +194,22 @@ export class EvmWallet {
           setState('gas_pending', { extra: JSON.stringify([h]) }); return;
         }
         toReceiver = total - feeUnits; if (toReceiver <= 0n) throw new Error('amount too small after fees');
-        sent.push(await this.#signSend(node, rpc, m.id, { to: m.token, data: ERC20.encodeFunctionData('transfer', [d.payout_address, toReceiver]), gasLimit: TOKEN_GAS, gasPrice, nonce: nonce++ }));
-        if (feeUnits > 0n) sent.push(await this.#signSend(node, rpc, m.id, { to: m.token, data: ERC20.encodeFunctionData('transfer', [this.treasury, feeUnits]), gasLimit: TOKEN_GAS, gasPrice, nonce: nonce++ }));
+        keep(await this.#signSend(node, rpc, m.id, { to: m.token, data: ERC20.encodeFunctionData('transfer', [d.payout_address, toReceiver]), gasLimit: TOKEN_GAS, gasPrice, nonce: nonce++ }));
+        if (feeUnits > 0n) keep(await this.#signSend(node, rpc, m.id, { to: m.token, data: ERC20.encodeFunctionData('transfer', [this.treasury, feeUnits]), gasLimit: TOKEN_GAS, gasPrice, nonce: nonce++ }));
       } else {
         toReceiver = total - feeUnits - txs * NATIVE_GAS * gasPrice; if (toReceiver <= 0n) throw new Error('amount too small after fees');
-        sent.push(await this.#signSend(node, rpc, m.id, { to: d.payout_address, value: toReceiver, gasLimit: NATIVE_GAS, gasPrice, nonce: nonce++ }));
-        if (feeUnits > 0n) sent.push(await this.#signSend(node, rpc, m.id, { to: this.treasury, value: feeUnits, gasLimit: NATIVE_GAS, gasPrice, nonce: nonce++ }));
+        keep(await this.#signSend(node, rpc, m.id, { to: d.payout_address, value: toReceiver, gasLimit: NATIVE_GAS, gasPrice, nonce: nonce++ }));
+        if (feeUnits > 0n) keep(await this.#signSend(node, rpc, m.id, { to: this.treasury, value: feeUnits, gasLimit: NATIVE_GAS, gasPrice, nonce: nonce++ }));
       }
       setState('broadcast', { txid: sent[0], extra: JSON.stringify(sent.slice(1)), amount: fmt(toReceiver, m.decimals) });
       audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'payout.broadcast', dealId: d.id, detail: { txids: sent, to: d.payout_address } });
     } catch (e) {
+      const partial = this.db.prepare("SELECT payout_txid FROM xwallet WHERE family='evm' AND deal_id=?").get(d.id)?.payout_txid;
+      if (partial) { // the receiver leg is already on its way: never send it again, even though a later leg failed
+        this.db.prepare("UPDATE xwallet SET payout_state='broadcast', payout_error=? WHERE family='evm' AND deal_id=?").run(String(e.message ?? e).slice(0, 300), d.id);
+        audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'payout.partial', dealId: d.id, detail: { error: String(e.message ?? e).slice(0, 300), txid: partial } });
+        log.error('evm payout: a later leg failed after the receiver was paid (staff must check the fee leg)', { deal: d.id, err: String(e.message ?? e) }); return;
+      }
       this.db.prepare("UPDATE xwallet SET payout_state=?, payout_error=? WHERE family='evm' AND deal_id=?").run(prev, String(e.message ?? e).slice(0, 300), d.id);
       audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'payout.failed', dealId: d.id, detail: { error: String(e.message ?? e).slice(0, 300) } });
       log.error('evm payout failed (will retry)', { deal: d.id, err: String(e.message ?? e) });

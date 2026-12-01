@@ -4,6 +4,8 @@ import { dealCapFor } from '../core/fees.js';
 import * as bip39 from 'bip39';
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
 import { log } from '../logger.js';
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const bs58 = { encode(buf) { let n = BigInt('0x' + Buffer.from(buf).toString('hex')); let o = ''; while (n > 0n) { o = B58[Number(n % 58n)] + o; n /= 58n; } for (const b of buf) { if (b) break; o = '1' + o; } return o; } }; // the transaction signature is its id, known before it is sent
 import { audit } from '../core/audit.js';
 
 const LAMPORTS = 1_000_000_000n; const TX_FEE = 5000n;
@@ -132,21 +134,28 @@ export class SolWallet {
     const tx = new Transaction({ feePayer: kp.publicKey, recentBlockhash: blockhash });
     for (const o of outs) tx.add(SystemProgram.transfer({ fromPubkey: kp.publicKey, toPubkey: new PublicKey(o.to), lamports: o.lamports }));
     tx.sign(kp);
-    return { sig: await this.rpc.send(tx.serialize()), lastValidBlockHeight };
+    return { tx, sig: bs58.encode(tx.signature), lastValidBlockHeight };
   }
   async #payout(d, total) {
     const claim = this.db.prepare("UPDATE xwallet SET payout_state='sending' WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(d.id);
     if (!claim.changes) return;
+    let signed = false;
     try {
       const kp = this.#kp(d.widx); if (kp.publicKey.toBase58() !== d.pay_address) throw new Error('derived address mismatch — refusing to sign');
       const rate = Number(d.wrate); const feeUsd = Number(d.send_usd) - Number(d.receive_usd);
       const fee = feeUsd > 0 ? BigInt(Math.round((feeUsd / rate) * 1e9)) : 0n;
       const toReceiver = total - fee - TX_FEE; if (toReceiver <= 0n) throw new Error('amount too small after fees');
       const outs = [{ to: d.payout_address, lamports: toReceiver }, ...(fee > 0n ? [{ to: this.treasury, lamports: fee }] : [])];
-      const { sig, lastValidBlockHeight } = await this.#send(kp, outs);
-      this.db.prepare("UPDATE xwallet SET payout_state='broadcast', payout_txid=?, payout_amount=?, payout_extra=? WHERE family='sol' AND deal_id=?").run(sig, fmtSol(toReceiver), JSON.stringify({ lastValid: lastValidBlockHeight }), d.id);
+      const built = await this.#send(kp, outs);
+      let sig = built.sig;
+      // the signature is known before sending, so it is saved first: if the send times out the payout is tracked (and only rebuilt once its blockhash has expired), never blindly re-sent
+      this.db.prepare("UPDATE xwallet SET payout_state='broadcast', payout_txid=?, payout_amount=?, payout_extra=? WHERE family='sol' AND deal_id=?").run(sig, fmtSol(toReceiver), JSON.stringify({ lastValid: built.lastValidBlockHeight }), d.id);
+      signed = true;
+      try { const got = await this.rpc.send(built.tx.serialize()); if (got && got !== sig) { sig = got; this.db.prepare("UPDATE xwallet SET payout_txid=? WHERE family='sol' AND deal_id=?").run(sig, d.id); } }
+      catch (e) { this.db.prepare("UPDATE xwallet SET payout_error=? WHERE family='sol' AND deal_id=?").run(String(e.message ?? e).slice(0, 300), d.id); log.warn('sol payout send unclear; tracking the signature', { deal: d.id, err: String(e.message ?? e) }); }
       audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'payout.broadcast', dealId: d.id, detail: { sig, to: d.payout_address, feeLamports: fee.toString() } });
     } catch (e) {
+      if (signed) return;
       this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_error=? WHERE family='sol' AND deal_id=?").run(String(e.message ?? e).slice(0, 300), d.id);
       audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'payout.failed', dealId: d.id, detail: { error: String(e.message ?? e).slice(0, 300) } });
       log.error('sol payout failed (will retry)', { deal: d.id, err: String(e.message ?? e) });
@@ -162,11 +171,20 @@ export class SolWallet {
     const total = await this.rpc.balance(d.pay_address, 'confirmed'); if (total <= TX_FEE) throw new Error('no funds at the deal address');
     const claim = this.db.prepare("UPDATE xwallet SET payout_state='sweeping' WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(dealId);
     if (!claim.changes) throw new Error('A payout or refund is already in progress for this deal.');
+    let signed = false;
     try {
-      const { sig } = await this.#send(kp, [{ to, lamports: total - TX_FEE }]);
+      const built = await this.#send(kp, [{ to, lamports: total - TX_FEE }]);
+      this.db.prepare("UPDATE xwallet SET payout_txid=? WHERE family='sol' AND deal_id=?").run(built.sig, dealId); // saved before sending
+      signed = true;
+      const sig = (await this.rpc.send(built.tx.serialize())) || built.sig;
       this.db.prepare("UPDATE xwallet SET payout_state='swept', payout_txid=? WHERE family='sol' AND deal_id=?").run(sig, dealId);
       return sig;
-    } catch (e) { this.db.prepare("UPDATE xwallet SET payout_state=NULL WHERE family='sol' AND deal_id=? AND payout_state='sweeping'").run(dealId); throw e; }
+    } catch (e) {
+      if (signed) { // it may have reached the network: stay locked so a refund is never sent twice
+        audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'sweep.uncertain', dealId, detail: { error: String(e.message ?? e).slice(0, 300) } });
+        const err = new Error('The refund may already have been sent. It is locked so it cannot be sent twice; staff must check the deal address before anything else happens.'); err.userFacing = true; err.uncertain = true; throw err;
+      }
+      this.db.prepare("UPDATE xwallet SET payout_state=NULL WHERE family='sol' AND deal_id=? AND payout_state='sweeping'").run(dealId); throw e; }
   }
   start(emit, everyMs = 20000) {
     const tick = () => this.scan(emit).catch((e) => log.error(`sol scan error: ${e?.message ?? e}`));
