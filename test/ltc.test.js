@@ -281,3 +281,38 @@ test('refund sweep: after an unclear broadcast the same saved transaction is re-
   const u = setup(); const d2 = await newDeal(u); u.db.prepare("UPDATE ltc_wallet SET payout_state='sweeping', payout_at=?").run(new Date(Date.now() - 6 * 60e3).toISOString());
   await u.w.scan(u.emit); assert.equal(wstate(u, d2.id).payout_state, null, 'an abandoned claim with nothing signed is released');
 });
+
+// ---- refund completion: accepted by the network is not done ----
+async function fundedRefund(extra = {}) {
+  const c = setup(extra); const { id, esc } = await newDeal(c); const sat = Math.round(Number(esc.payAmount) * 1e8);
+  c.state.utxos = [{ txid: 'd'.repeat(64), vout: 0, value: sat, status: { confirmed: true, block_height: 1000 } }];
+  return { c, id };
+}
+test('refund: accepted by the network stays pending and locked; confirmed only at the required confirmations', async () => {
+  const { c, id } = await fundedRefund(); c.cfg.ltc.payoutConfirmations = 3;
+  const txid = await c.w.sweep(id, RECV);
+  assert.ok(txid); assert.equal(wstate(c, id).payout_state, 'sweeping', 'broadcast accepted is not swept');
+  assert.equal(c.w.refundStatus(id).status, 'pending');
+  for (const n of [null, 0, 1, 2]) { c.state.txConf = n; await c.w.scan(c.emit); assert.equal(c.w.refundStatus(id).status, 'pending', `conf ${n} is not enough`); assert.equal(wstate(c, id).payout_state, 'sweeping'); }
+  await assert.rejects(() => c.w.sweep(id, RECV), /already in progress/, 'a duplicate refund request is refused while pending');
+  c.state.txConf = 3; await c.w.scan(c.emit);
+  assert.equal(wstate(c, id).payout_state, 'swept'); assert.equal(c.w.refundStatus(id).status, 'confirmed');
+  await assert.rejects(() => c.w.sweep(id, RECV), /already/, 'and refused after it is confirmed');
+});
+test('refund: a timed-out broadcast is uncertain (locked); a rejected one is failed and releases the lock', async () => {
+  const a = await fundedRefund(); a.c.state.broadcastMode = 'timeout';
+  await assert.rejects(() => a.c.w.sweep(a.id, RECV), (e) => e.uncertain);
+  assert.equal(a.c.w.refundStatus(a.id).status, 'uncertain');
+  await assert.rejects(() => a.c.w.sweep(a.id, RECV), /already in progress/);
+  const b = await fundedRefund(); b.c.state.broadcastMode = 'reject';
+  await assert.rejects(() => b.c.w.sweep(b.id, RECV), /rejected|relay/i);
+  assert.equal(b.c.w.refundStatus(b.id).status, 'failed'); assert.equal(wstate(b.c, b.id).payout_state, null);
+});
+test('refund: a pending refund survives a restart and is confirmed by the new process', async () => {
+  const { c, id } = await fundedRefund(); await c.w.sweep(id, RECV);
+  const hex = wstate(c, id).payout_hex;
+  const w2 = new LtcWallet(c.cfg, c.db, { fetchImpl: c.w.fetch ?? undefined, mnemonic: { mnemonic: MN, source: 'env' } });
+  assert.equal(w2.refundStatus(id).status, 'pending');
+  assert.equal(c.state.broadcasts.filter((h) => h === hex).length, 1);
+  c.state.txConf = 1; await c.w.scan(c.emit); assert.equal(w2.refundStatus(id).status, 'confirmed');
+});

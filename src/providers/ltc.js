@@ -58,7 +58,7 @@ export class LtcWallet {
     db.exec(`CREATE TABLE IF NOT EXISTS ltc_wallet(idx INTEGER PRIMARY KEY, deal_id TEXT UNIQUE NOT NULL, address TEXT UNIQUE NOT NULL,
       expected_sat INTEGER, required_conf INTEGER, rate_usd TEXT, funded INTEGER NOT NULL DEFAULT 0, seen_txids TEXT NOT NULL DEFAULT '[]',
       payout_state TEXT, payout_txid TEXT, payout_error TEXT, created_at TEXT NOT NULL)`);
-    for (const col of ['payout_sat INTEGER', 'payout_hex TEXT', 'payout_at TEXT']) { try { db.exec(`ALTER TABLE ltc_wallet ADD COLUMN ${col}`); } catch { /* column already exists */ } }
+    for (const col of ['payout_sat INTEGER', 'payout_hex TEXT', 'payout_at TEXT', 'sweep_sent INTEGER NOT NULL DEFAULT 0']) { try { db.exec(`ALTER TABLE ltc_wallet ADD COLUMN ${col}`); } catch { /* column already exists */ } }
     this.treasury = cfg.ltc.treasury || this.#addr(this.#key(1, 0));
     this.validateAddress(this.treasury);
   }
@@ -238,13 +238,14 @@ export class LtcWallet {
   /** A refund that is locked in 'sweeping' (an unclear broadcast, or a crash): re-send the SAME saved transaction, and unlock only when the chain settles it. */
   async #trackSweep(d) {
     const w = this.db.prepare('SELECT payout_txid, payout_hex, payout_at FROM ltc_wallet WHERE deal_id=?').get(d.id);
+    const setSent = () => this.db.prepare("UPDATE ltc_wallet SET sweep_sent=1 WHERE deal_id=? AND payout_state='sweeping'").run(d.id);
     if (!w.payout_hex) { if (Date.now() - Date.parse(w.payout_at ?? 0) > 5 * 60e3) this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL WHERE deal_id=? AND payout_state='sweeping'").run(d.id); return; } // nothing was signed: nothing can have been sent
     const conf = await this.#txConf(w.payout_txid);
-    if (conf != null && conf >= 1) { this.db.prepare("UPDATE ltc_wallet SET payout_state='swept' WHERE deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.recovered', dealId: d.id, detail: { txid: w.payout_txid } }); return; }
-    try { await this.#broadcast(w.payout_hex); }
+    if (conf != null && conf >= this.cfg.ltc.payoutConfirmations) { this.db.prepare("UPDATE ltc_wallet SET payout_state='swept' WHERE deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.recovered', dealId: d.id, detail: { txid: w.payout_txid } }); return; }
+    try { await this.#broadcast(w.payout_hex); setSent(); }
     catch (e) {
       const msg = String(e?.message ?? e);
-      if (/already (known|in|exists)|txn-already|already in block/i.test(msg)) return;
+      if (/already (known|in|exists)|txn-already|already in block/i.test(msg)) { setSent(); return; }
       if (/rejected/i.test(msg) && conf == null) { this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_hex=NULL, payout_txid=NULL WHERE deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.rejected', dealId: d.id, detail: { error: msg.slice(0, 200) } }); }
     }
   }
@@ -354,7 +355,8 @@ export class LtcWallet {
       this.db.prepare("UPDATE ltc_wallet SET payout_txid=?, payout_hex=?, payout_sat=? WHERE deal_id=?").run(tx.txid, tx.hex, tx.toSat, dealId); // saved before sending
       signed = true;
       const txid = (await this.#broadcast(tx.hex)) || tx.txid;
-      this.db.prepare("UPDATE ltc_wallet SET payout_state='swept', payout_txid=? WHERE deal_id=?").run(txid, dealId);
+      // Accepted by the network is NOT done: the refund stays 'sweeping' (locked) until #trackSweep sees it confirmed.
+      this.db.prepare("UPDATE ltc_wallet SET payout_txid=?, sweep_sent=1 WHERE deal_id=?").run(txid, dealId);
       return txid;
     } catch (e) {
       const msg = String(e?.message ?? e);
@@ -365,6 +367,16 @@ export class LtcWallet {
       this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_hex=NULL, payout_txid=NULL WHERE deal_id=? AND payout_state='sweeping'").run(dealId); // nothing was sent
       throw e;
     }
+  }
+
+  /** Where a refund stands. confirmed = on chain with enough confirmations; pending = accepted by the network, waiting; uncertain = signed and stored but not known to be accepted;
+   *  failed = definitely not going to happen (the lock was released, a new refund may be requested); none = no refund was ever started. */
+  refundStatus(dealId) {
+    const w = this.db.prepare('SELECT payout_state, payout_txid, payout_hex, sweep_sent FROM ltc_wallet WHERE deal_id=?').get(dealId);
+    if (!w) return { status: 'none' };
+    if (w.payout_state === 'swept') return { status: 'confirmed', txid: w.payout_txid };
+    if (w.payout_state === 'sweeping') return { status: w.payout_hex && !w.sweep_sent ? 'uncertain' : 'pending', txid: w.payout_txid ?? undefined };
+    return { status: w.payout_state == null ? 'failed' : 'none' };
   }
 
   start(emit, everyMs = 20000) {

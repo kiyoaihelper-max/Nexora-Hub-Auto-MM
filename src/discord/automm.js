@@ -613,21 +613,61 @@ export async function refundYes(i, ctx, id, raw) {
   const addr = V.payoutAddress(d.asset, d.network, raw);
   const claim = ctx.db.prepare("UPDATE cancel_req SET state='refunding', address=? WHERE deal_id=? AND state='address'").run(addr, id);
   if (!claim.changes) throw new UserError('This refund is already being processed, or was not agreed by both traders.');
+  inflight.add(id);
   await i.update(ui.asCard({ content: null, embeds: [ui.base(ctx.cfg, 'Sending your refund', `Sending the funds to \`${addr}\`...`)], components: [], allowedMentions: { parse: [] } }));
   try {
     cancelable(load(ctx, id)); // fresh read right before any funds move
     const short = d.short_state === 'pending';
     const txid = await ctx.provider.sweep(id, addr);
-    ctx.db.prepare('DELETE FROM cancel_req WHERE deal_id=?').run(id);
-    ctx.deals.refundCancel(id, i.user.id, { txid, address: addr, short });
-    const url = ctx.provider.explorerTx?.(txid, d);
-    await i.channel.send(ui.asCard({ content: `<@${d.sender_id}> <@${d.receiver_id}>`, embeds: [ui.base(ctx.cfg, 'Deal cancelled and refunded', `${short ? 'The sender cancelled after sending less than the deal amount.' : 'Both traders agreed to cancel.'} The funds were sent back to the sender.\n\n**Refund address:** \`${addr}\`\n**TXID:** \`${txid}\`${url ? `\n[View on explorer](${url})` : ''}`)], allowedMentions: { users: [d.sender_id, d.receiver_id] } }));
+    ctx.db.prepare('UPDATE cancel_req SET txid=? WHERE deal_id=?').run(txid ?? null, id);
+    // The network accepting the transaction is NOT the refund being done. Providers without refundStatus (demo/stubs) settle at once.
+    const st = ctx.provider.refundStatus?.(id) ?? { status: 'confirmed' };
+    if (st.status === 'confirmed') await completeRefund(ctx, i.channel, load(ctx, id), txid ?? st.txid, addr, short, i.user.id);
+    else if (st.status === 'failed') throw new UserError('The refund did not go through and the funds did not move. Type your address again to retry.');
+    else {
+      const url = ctx.provider.explorerTx?.(txid, d);
+      audit(ctx.db, { actor: 'system', action: 'cancel.refund_pending', dealId: id, detail: { status: st.status, txid } });
+      await i.channel.send(ui.asCard({ content: `<@${d.sender_id}>`, embeds: [ui.base(ctx.cfg, 'Refund sent, waiting for confirmation', `The refund was submitted to \`${addr}\`. **The deal stays open and locked** until the network confirms it. This can take a few minutes.\n\n**TXID:** \`${txid}\`${url ? `\n[View on explorer](${url})` : ''}`)], allowedMentions: { users: [d.sender_id] } }));
+    }
   } catch (e) {
     // Only a definite failure re-opens the request. If the refund may already have been broadcast, it stays 'refunding' (locked) so nobody can send it twice.
     if (!e?.uncertain) ctx.db.prepare("UPDATE cancel_req SET state='address', address=NULL WHERE deal_id=? AND state='refunding'").run(id);
     else audit(ctx.db, { actor: 'system', action: 'cancel.refund_uncertain', dealId: id, detail: { error: String(e.message ?? e).slice(0, 200) } });
     log.error('refund failed', { deal: id, err: String(e?.message ?? e) });
     await i.channel.send(ui.asCard({ content: `<@${d.sender_id}>`, embeds: [ui.base(ctx.cfg, 'Refund failed', `${e instanceof UserError || e?.userFacing ? e.message : 'The refund could not be sent. Nothing was moved. Type your address again to retry, or ask an admin.'}`, ui.BRAND.red)], allowedMentions: { users: [d.sender_id] } }));
+  } finally { inflight.delete(id); }
+}
+
+const inflight = new Set(); // refunds whose sweep call is still running in this process: the settler must not judge them yet
+
+/** Only called once the provider says the refund is confirmed on chain. Cancels the deal and tells the room. */
+async function completeRefund(ctx, channel, d, txid, addr, short, actor) {
+  if (!ctx.db.prepare('DELETE FROM cancel_req WHERE deal_id=?').run(d.id).changes) return; // someone else already finished it
+  ctx.deals.refundCancel(d.id, actor, { txid, address: addr, short });
+  const url = ctx.provider.explorerTx?.(txid, d);
+  await channel?.send(ui.asCard({ content: `<@${d.sender_id}> <@${d.receiver_id}>`, embeds: [ui.base(ctx.cfg, 'Deal cancelled and refunded', `${short ? 'The sender cancelled after sending less than the deal amount.' : 'Both traders agreed to cancel.'} The funds were sent back to the sender.\n\n**Refund address:** \`${addr}\`\n**TXID:** \`${txid}\`${url ? `\n[View on explorer](${url})` : ''}`)], allowedMentions: { users: [d.sender_id, d.receiver_id] } })).catch((e) => log.error('refund notice failed', e));
+}
+
+/** Runs at boot and every 15 s. Settles refunds that were accepted but not yet confirmed, including ones left over from before a restart.
+ *  confirmed -> cancel the deal; failed (lock released, nothing moved) -> ask for the address again; pending/uncertain -> keep waiting, still locked. */
+export async function settleRefunds(ctx) {
+  const rows = ctx.db.prepare("SELECT c.deal_id, c.address, c.txid, c.created_at FROM cancel_req c WHERE c.state='refunding'").all();
+  for (const r of rows) {
+    try {
+      if (inflight.has(r.deal_id) || !ctx.provider.refundStatus) continue;
+      const d = ctx.db.prepare("SELECT * FROM deals WHERE id=? AND status='verification_pending'").get(r.deal_id);
+      if (!d) { ctx.db.prepare('DELETE FROM cancel_req WHERE deal_id=?').run(r.deal_id); continue; }
+      const st = ctx.provider.refundStatus(r.deal_id);
+      const channel = d.channel_id ? await ctx.client?.channels?.fetch(d.channel_id).catch(() => null) : null;
+      if (st.status === 'confirmed') await completeRefund(ctx, channel, d, st.txid ?? r.txid, r.address, d.short_state === 'pending', d.sender_id);
+      else if (st.status === 'failed' || st.status === 'none') {
+        if (!r.txid && Date.now() - Date.parse(r.created_at) < 120e3) continue; // a sweep that just started in another tick has not saved anything yet
+        if (ctx.db.prepare("UPDATE cancel_req SET state='address', address=NULL, txid=NULL WHERE deal_id=? AND state='refunding'").run(r.deal_id).changes) {
+          audit(ctx.db, { actor: 'system', action: 'cancel.refund_failed', dealId: r.deal_id, detail: { status: st.status } });
+          await channel?.send(ui.asCard({ content: `<@${d.sender_id}>`, embeds: [ui.base(ctx.cfg, 'Refund did not go through', 'The refund was not confirmed and **no funds moved**. Type your refund address in this room again to retry.', ui.BRAND.danger)], allowedMentions: { users: [d.sender_id] } })).catch(() => {});
+        }
+      }
+    } catch (e) { log.error('refund settle failed', { deal: r.deal_id, err: String(e?.message ?? e) }); }
   }
 }
 export async function refundNo(i, ctx, id) {

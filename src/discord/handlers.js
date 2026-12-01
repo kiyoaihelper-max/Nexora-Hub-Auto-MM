@@ -469,8 +469,9 @@ const commands = {
       await i.deferReply({ flags: EPH });
       let txid;
       try { txid = await ctx.provider.sweep(id, to); } catch (e) { throw new UserError(String(e.message ?? e).slice(0, 200)); }
-      staffAudit('staff.refund_sent', id, { to, txid });
-      return i.editReply({ embeds: [ui.okEmbed(ctx.cfg, 'Refund broadcast', `Deal \`${id}\` funds sent to \`${to}\`.\n${ctx.provider.explorerTx(txid, dealRow)}`)] });
+      const st = ctx.provider.refundStatus?.(id)?.status ?? 'confirmed';
+      staffAudit('staff.refund_sent', id, { to, txid, status: st });
+      return i.editReply({ embeds: [ui.okEmbed(ctx.cfg, st === 'confirmed' ? 'Refund confirmed' : 'Refund submitted', `Deal \`${id}\` refund to \`${to}\`: **${st}**.${st === 'confirmed' ? '' : ' It is not final until the network confirms it; the deal is not cancelled by this command.'}\n${ctx.provider.explorerTx(txid, dealRow)}`)] });
     }
     if (sub === 'claim') {
       need(i, ctx, 'deal.claim'); const d = ctx.deals.claim(V.dealId(i.options.getString('deal_id', true)), i.user.id);

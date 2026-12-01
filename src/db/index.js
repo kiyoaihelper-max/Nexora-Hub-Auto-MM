@@ -125,6 +125,8 @@ export function openDb(file) {
   for (const [c, t] of Object.entries(want)) if (!have.has(c)) db.exec(`ALTER TABLE deals ADD COLUMN ${c} ${t}`);
   const sp = new Set(db.prepare('PRAGMA table_info(status_payouts)').all().map((c) => c.name));
   for (const [c, t] of Object.entries({ room_id: 'TEXT', address_ok: 'INTEGER NOT NULL DEFAULT 0', send_state: 'TEXT', notified: 'INTEGER NOT NULL DEFAULT 0', close_at: 'INTEGER' })) if (!sp.has(c)) db.exec(`ALTER TABLE status_payouts ADD COLUMN ${c} ${t}`);
+  const cr = new Set(db.prepare('PRAGMA table_info(cancel_req)').all().map((c) => c.name));
+  if (!cr.has('txid')) db.exec('ALTER TABLE cancel_req ADD COLUMN txid TEXT');
   db.tx = (fn) => {
     db.exec('BEGIN IMMEDIATE');
     try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }

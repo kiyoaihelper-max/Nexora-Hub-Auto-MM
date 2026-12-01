@@ -1166,3 +1166,44 @@ test('vouch: a finished live deal gets a vouch line for the middleman that follo
   ctx.cfg.privacyChoiceSec = 0; await syncDeal(ctx, ctx.deals.get(id), 'completed'); assert.equal(cardsIn(), 1);
   ctx.db.prepare("UPDATE deals SET mode='demo' WHERE id=?").run(id); await syncDeal(ctx, ctx.deals.get(id), 'completed'); assert.equal(cardsIn(), 1, 'demo deals get no vouch card');
 });
+
+// ---- refund completion: the deal is cancelled only once the provider says the refund is confirmed ----
+async function toRefund(ctx) {
+  const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  await sim('funds.observed'); await sim('escrow.funded');
+  await click(ctx, A, `nx:am-cancelask:${id}`); await click(ctx, B, `nx:am-cancelyes:${id}`);
+  return id;
+}
+test('refund accepted but not confirmed: the deal is NOT cancelled, the request stays locked, duplicates send nothing; confirmation completes it once', async () => {
+  const { settleRefunds } = await import('../src/discord/automm.js');
+  const ctx = setup(); const id = await toRefund(ctx);
+  let calls = 0, status = 'pending'; ctx.provider.sweep = async () => { calls++; return 'a'.repeat(64); }; ctx.provider.refundStatus = () => ({ status, txid: 'a'.repeat(64) });
+  await click(ctx, A, `nx:am-refyes:${id}:${LTC}`); await ctx.settle();
+  assert.notEqual(ctx.deals.get(id).status, 'cancelled', 'accepted by the RPC is not refunded');
+  const row = () => ctx.db.prepare('SELECT state, txid FROM cancel_req').get(); assert.equal(row().state, 'refunding'); assert.equal(row().txid, 'a'.repeat(64));
+  assert.match(text(await click(ctx, A, `nx:am-refyes:${id}:${LTC}`)), /already being processed|agreed/); assert.equal(calls, 1, 'duplicate click sends nothing');
+  for (const s of ['pending', 'uncertain']) { status = s; await settleRefunds(ctx); await settleRefunds(ctx); assert.notEqual(ctx.deals.get(id).status, 'cancelled', `${s} keeps it locked`); assert.equal(row().state, 'refunding'); }
+  status = 'confirmed'; await settleRefunds(ctx); assert.equal(ctx.deals.get(id).status, 'cancelled'); assert.equal(ctx.db.prepare('SELECT COUNT(*) n FROM cancel_req').get().n, 0);
+  await settleRefunds(ctx); assert.equal(calls, 1, 'no second sweep, ever');
+});
+test('refund pending across a restart: the settler picks it up from the database alone; a failed refund re-opens the address step', async () => {
+  const { settleRefunds } = await import('../src/discord/automm.js');
+  const ctx = setup(); const id = await toRefund(ctx);
+  ctx.provider.sweep = async () => 'b'.repeat(64); let status = 'pending'; ctx.provider.refundStatus = () => ({ status, txid: 'b'.repeat(64) });
+  await click(ctx, A, `nx:am-refyes:${id}:${LTC}`); await ctx.settle();
+  // restart: nothing in memory, a fresh settler call reads cancel_req + the provider
+  status = 'failed'; await settleRefunds(ctx);
+  assert.equal(ctx.db.prepare('SELECT state, address FROM cancel_req').get().state, 'address'); assert.notEqual(ctx.deals.get(id).status, 'cancelled');
+  assert.ok(ctx.db.prepare("SELECT 1 FROM audit_log WHERE action='cancel.refund_failed'").get());
+  const c2 = setup(); const id2 = await toRefund(c2); c2.provider.sweep = async () => 'c'.repeat(64); let s2 = 'pending'; c2.provider.refundStatus = () => ({ status: s2, txid: 'c'.repeat(64) });
+  await click(c2, A, `nx:am-refyes:${id2}:${LTC}`); await c2.settle(); s2 = 'confirmed'; await settleRefunds(c2); assert.equal(c2.deals.get(id2).status, 'cancelled');
+});
+test('refund: an RPC timeout during the sweep (uncertain) is not completed by the settler until the provider confirms', async () => {
+  const { settleRefunds } = await import('../src/discord/automm.js');
+  const ctx = setup(); const id = await toRefund(ctx);
+  ctx.provider.sweep = async () => { const e = new Error('The refund may already have been sent.'); e.uncertain = true; e.userFacing = true; throw e; }; let status = 'uncertain'; ctx.provider.refundStatus = () => ({ status });
+  await click(ctx, A, `nx:am-refyes:${id}:${LTC}`); await ctx.settle(); await settleRefunds(ctx);
+  assert.equal(ctx.db.prepare('SELECT state FROM cancel_req').get().state, 'refunding'); assert.notEqual(ctx.deals.get(id).status, 'cancelled');
+  status = 'confirmed'; await settleRefunds(ctx); assert.equal(ctx.deals.get(id).status, 'cancelled');
+});

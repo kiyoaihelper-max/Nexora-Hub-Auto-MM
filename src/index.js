@@ -20,7 +20,7 @@ import { startGiveawayLoop } from './discord/giveaway.js';
 import { startPollLoop } from './discord/poll.js';
 import { startTotalsLoop } from './discord/totals.js';
 import { startInvites } from './discord/invites.js';
-import { recoverReleases, partnerFromMessage, payoutFromMessage, refundFromMessage } from './discord/automm.js';
+import { recoverReleases, settleRefunds, partnerFromMessage, payoutFromMessage, refundFromMessage } from './discord/automm.js';
 import { scheduleIdleCloser } from './jobs/idle.js';
 import { route } from './discord/handlers.js';
 import { addressFromMessage as statusAddressFromMessage } from './discord/status.js';
@@ -84,6 +84,7 @@ function boot(level) {
     try { ctx.guildOwnerId = (await client.guilds.fetch(cfg.guildId)).ownerId; log.info('guild owner resolved'); } catch (e) { log.error('could not fetch guild owner (check GUILD_ID)', e); }
     try { await registerCommands(cfg, { clear: cfg.messageContent && !cfg.slashCommands }); if (cfg.messageContent && !cfg.slashCommands) log.info('only /giveaway and /poll are slash commands; the rest use the prefix', { prefix: cfg.prefix }); } catch (e) { log.error('command registration failed', e); }
     recoverReleases(ctx); scheduleIdleCloser(ctx);
+    settleRefunds(ctx).catch((e) => log.error('refund settle failed', e)); setInterval(() => settleRefunds(ctx).catch((e) => log.error('refund settle failed', e)), 15_000).unref?.();
     try { if (seedPause(db, '2026-11-25-12h', 12 * 3600e3)) log.info('welcome message and join ping paused for 12 hours'); } catch (e) { log.error('pause seed failed', e); }
     if (level >= 2) import('./discord/trustroles.js').then((m) => m.sweepTrustRoles(ctx)).then((r) => log.info('trust roles synced', r)).catch((e) => log.error('trust role sweep failed', e));
     if (level >= 2 && cfg.autoRoleId) client.guilds.fetch(cfg.guildId).then((g) => sweepAutoRole(ctx, g)).catch((e) => log.error('auto role sweep failed', e));
