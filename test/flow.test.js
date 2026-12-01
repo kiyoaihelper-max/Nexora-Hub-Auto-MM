@@ -521,6 +521,35 @@ test('Railway restart: a pending release countdown is re-armed and still fires o
   recoverReleases(ctx); await new Promise((r) => setTimeout(r, 200)); assert.equal(ctx.db.prepare("SELECT COUNT(*) n FROM audit_log WHERE action='release.sent_to_provider'").get().n, 1, 'recovering again never releases twice');
 });
 
+test('refund with an uncertain broadcast stays locked: the request is not re-opened, so it cannot be sent twice', async () => {
+  const ctx = setup(); const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  await sim('funds.observed'); await sim('escrow.funded');
+  await click(ctx, A, `nx:am-cancelask:${id}`); await click(ctx, B, `nx:am-cancelyes:${id}`);
+  let calls = 0; ctx.provider.sweep = async () => { calls++; const e = new Error('The refund may already have been sent. It is locked so it cannot be sent twice.'); e.userFacing = true; e.uncertain = true; throw e; };
+  await click(ctx, A, `nx:am-refyes:${id}:${LTC}`); await ctx.settle();
+  assert.equal(ctx.db.prepare('SELECT state FROM cancel_req').get().state, 'refunding', 'stays locked');
+  assert.match(text(await click(ctx, A, `nx:am-refyes:${id}:${LTC}`)), /already being processed|agreed/); assert.equal(calls, 1, 'the refund is never attempted again');
+  assert.ok(ctx.db.prepare("SELECT 1 FROM audit_log WHERE action='cancel.refund_uncertain'").get()); assert.notEqual(ctx.deals.get(id).status, 'cancelled');
+  // a definite failure re-opens it
+  const c2 = setup(); const id2 = await runToRoom(c2, { amount: '2' });
+  const sim2 = async (event) => { const i = fake(c2, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id2, event } }); await route(i, c2); await c2.settle(); };
+  await sim2('funds.observed'); await sim2('escrow.funded'); await click(c2, A, `nx:am-cancelask:${id2}`); await click(c2, B, `nx:am-cancelyes:${id2}`);
+  c2.provider.sweep = async () => { throw new Error('no funds at the deal address'); }; await click(c2, A, `nx:am-refyes:${id2}:${LTC}`); await c2.settle();
+  assert.equal(c2.db.prepare('SELECT state FROM cancel_req').get().state, 'address');
+});
+test('fireRelease: when the release was cancelled in the meantime nothing is sent to the provider and no release is audited', async () => {
+  const ctx = setup(); const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  await sim('funds.observed'); await sim('escrow.funded');
+  ctx.db.prepare('UPDATE deals SET release_at=?, release_by=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), A, id);
+  let requested = 0; ctx.provider.requestRelease = async () => { requested++; return { accepted: true }; };
+  const real = ctx.deals.markReleased.bind(ctx.deals);
+  ctx.deals.markReleased = (x) => { ctx.db.prepare("INSERT INTO cancel_req(deal_id, requested_by, agreed, state, created_at) VALUES(?,?,?,?,?)").run(x, B, '[]', 'asking', new Date().toISOString()); return real(x); }; // a cancel request lands between the check and the update
+  assert.equal(await fireRelease(ctx, id), 'skipped'); assert.equal(requested, 0);
+  assert.equal(ctx.db.prepare("SELECT COUNT(*) n FROM audit_log WHERE action IN ('release.sent_to_provider','release.approved')").get().n, 0); assert.equal(ctx.deals.get(id).released_at, null);
+});
+
 test('short payment: warning with the real amount; sender continues or cancels and gets the exact amount back', async () => {
   const { refundFromMessage } = await import('../src/discord/automm.js');
   const mk = async () => { const ctx = setup(); const id = await runToRoom(ctx, { amount: '10' }); const room = ctx.chans.get(ctx.room);

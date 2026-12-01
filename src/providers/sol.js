@@ -35,7 +35,7 @@ export function makeRpc(urls) {
     blockhash: () => any((c) => c.getLatestBlockhash('confirmed')),
     blockHeight: () => any((c) => c.getBlockHeight('confirmed')),
     send: (raw) => any((c) => c.sendRawTransaction(raw, { preflightCommitment: 'confirmed' })),
-    status: (sig) => any(async (c) => { const s = (await c.getSignatureStatuses([sig], { searchTransactionHistory: true })).value[0]; return !s ? null : { confirmed: ['confirmed', 'finalized'].includes(s.confirmationStatus), err: !!s.err }; }),
+    status: (sig) => any(async (c) => { const s = (await c.getSignatureStatuses([sig], { searchTransactionHistory: true })).value[0]; return !s ? null : { confirmed: ['confirmed', 'finalized'].includes(s.confirmationStatus), finalized: s.confirmationStatus === 'finalized', err: !!s.err }; }),
   };
 }
 
@@ -50,6 +50,7 @@ export class SolWallet {
     db.exec(`CREATE TABLE IF NOT EXISTS xwallet(family TEXT NOT NULL, idx INTEGER NOT NULL, deal_id TEXT UNIQUE NOT NULL, address TEXT NOT NULL, expected TEXT NOT NULL,
       required_conf INTEGER NOT NULL, rate_usd TEXT, funded INTEGER NOT NULL DEFAULT 0, payout_state TEXT, payout_txid TEXT, payout_extra TEXT, payout_amount TEXT, payout_error TEXT,
       created_at TEXT NOT NULL, PRIMARY KEY(family, idx))`);
+    try { db.exec('ALTER TABLE xwallet ADD COLUMN payout_at TEXT'); } catch { /* column already exists */ }
     this.treasury = cfg.sol?.treasury || this.#kp(1000000).publicKey.toBase58();
     this.validateAddress(this.treasury);
   }
@@ -87,13 +88,14 @@ export class SolWallet {
   async requestPayout() { return { accepted: true }; }
 
   async scan(emit) {
-    const deals = this.db.prepare(`SELECT d.*, w.idx AS widx, w.expected, w.rate_usd AS wrate, w.funded, w.payout_state, w.payout_txid, w.payout_extra
+    const deals = this.db.prepare(`SELECT d.*, w.idx AS widx, w.expected, w.rate_usd AS wrate, w.funded, w.payout_state, w.payout_txid, w.payout_extra, w.payout_at
       FROM deals d JOIN xwallet w ON w.deal_id=d.id AND w.family='sol' WHERE d.mode='live' AND d.status IN ('awaiting_provider','verification_pending')`).all();
     for (const d of deals) { try { await this.#scanDeal(d, emit); } catch (e) { log.error(`sol scan failed for ${d.id}: ${e?.message ?? e}`); } }
     return { scanned: deals.length };
   }
   async #scanDeal(d, emit) {
     if (d.payout_state === 'broadcast') return this.#confirmPayout(d, emit);
+    if (['sending', 'sweeping'].includes(d.payout_state)) return this.#trackClaim(d);
     const exp = BigInt(d.expected); const seen = await this.rpc.balance(d.pay_address, 'confirmed');
     const minOk = (exp * (1000n - BigInt(Math.round((this.cfg.evm?.tolerance ?? 0.005) * 1000)))) / 1000n;
     if (seen > 0n && d.payout_state == null) {
@@ -124,10 +126,22 @@ export class SolWallet {
   async #confirmPayout(d, emit) {
     const st = await this.rpc.status(d.payout_txid);
     if (st?.err) { this.db.prepare("UPDATE xwallet SET payout_state='failed' WHERE family='sol' AND deal_id=?").run(d.id); audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'payout.reverted', dealId: d.id, detail: { sig: d.payout_txid } }); log.error('sol payout transaction failed', { deal: d.id }); return; }
-    if (st?.confirmed) { emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address }); return; }
+    // FINALITY POLICY: a SOL payout completes only when the cluster reports it FINALIZED. "processed" or "confirmed" (optimistic) is not enough, whatever PAYOUT_CONFIRMATIONS says.
+    if (st?.finalized === true) { emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address }); return; }
     // never landed and the blockhash has expired: safe to rebuild and send again
     const last = Number(JSON.parse(d.payout_extra ?? '{}').lastValid ?? 0);
     if (last && (await this.rpc.blockHeight()) > last + 5) { this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='sol' AND deal_id=?").run(d.id); log.warn('sol payout expired before landing; retrying', { deal: d.id }); }
+  }
+  /** A claim that is still 'sending'/'sweeping' after a restart. With a saved signature it is followed to a final answer; without one nothing was ever sent, so it is released after a while. */
+  async #trackClaim(d) {
+    const sweeping = d.payout_state === 'sweeping';
+    if (!d.payout_txid) { if (Date.now() - Date.parse(d.payout_at ?? 0) > 5 * 60e3) this.db.prepare("UPDATE xwallet SET payout_state=NULL WHERE family='sol' AND deal_id=? AND payout_state IN ('sending','sweeping')").run(d.id); return; }
+    if (!sweeping) return; // a payout with a signature is always 'broadcast'
+    const st = await this.rpc.status(d.payout_txid);
+    if (st?.err) { this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='sol' AND deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'sweep.failed_on_chain', dealId: d.id, detail: { sig: d.payout_txid } }); return; }
+    if (st?.finalized === true) { this.db.prepare("UPDATE xwallet SET payout_state='swept' WHERE family='sol' AND deal_id=?").run(d.id); audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'sweep.recovered', dealId: d.id, detail: { sig: d.payout_txid } }); return; }
+    const last = Number(JSON.parse(d.payout_extra ?? '{}').lastValid ?? 0);
+    if (!st && last && (await this.rpc.blockHeight()) > last + 5) { this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='sol' AND deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'sweep.expired', dealId: d.id, detail: { sig: d.payout_txid } }); } // its blockhash expired and it never landed: it can never land now
   }
   async #send(kp, outs) {
     const { blockhash, lastValidBlockHeight } = await this.rpc.blockhash();
@@ -137,7 +151,7 @@ export class SolWallet {
     return { tx, sig: bs58.encode(tx.signature), lastValidBlockHeight };
   }
   async #payout(d, total) {
-    const claim = this.db.prepare("UPDATE xwallet SET payout_state='sending' WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(d.id);
+    const claim = this.db.prepare("UPDATE xwallet SET payout_state='sending', payout_at=? WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(new Date().toISOString(), d.id);
     if (!claim.changes) return;
     let signed = false;
     try {
@@ -169,12 +183,12 @@ export class SolWallet {
     this.validateAddress(to);
     const kp = this.#kp(d.widx); if (kp.publicKey.toBase58() !== d.pay_address) throw new Error('derived address mismatch — refusing to sign');
     const total = await this.rpc.balance(d.pay_address, 'confirmed'); if (total <= TX_FEE) throw new Error('no funds at the deal address');
-    const claim = this.db.prepare("UPDATE xwallet SET payout_state='sweeping' WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(dealId);
+    const claim = this.db.prepare("UPDATE xwallet SET payout_state='sweeping', payout_at=? WHERE family='sol' AND deal_id=? AND payout_state IS NULL").run(new Date().toISOString(), dealId);
     if (!claim.changes) throw new Error('A payout or refund is already in progress for this deal.');
     let signed = false;
     try {
       const built = await this.#send(kp, [{ to, lamports: total - TX_FEE }]);
-      this.db.prepare("UPDATE xwallet SET payout_txid=? WHERE family='sol' AND deal_id=?").run(built.sig, dealId); // saved before sending
+      this.db.prepare("UPDATE xwallet SET payout_txid=?, payout_extra=? WHERE family='sol' AND deal_id=?").run(built.sig, JSON.stringify({ lastValid: built.lastValidBlockHeight }), dealId); // saved before sending
       signed = true;
       const sig = (await this.rpc.send(built.tx.serialize())) || built.sig;
       this.db.prepare("UPDATE xwallet SET payout_state='swept', payout_txid=? WHERE family='sol' AND deal_id=?").run(sig, dealId);

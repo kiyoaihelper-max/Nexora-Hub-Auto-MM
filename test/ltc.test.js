@@ -270,3 +270,14 @@ test('rewards: simultaneous payouts are serialized and never spend the same coin
   const r = setup({ utxos: [utxo('d', 3_000_000)] }); r.state.broadcastMode = 'reject';
   await assert.rejects(() => r.w.sendReward(RECV, 100), /rejected|relay/); r.state.broadcastMode = 'ok'; await r.w.sendReward(RECV, 100); assert.equal(r.state.broadcasts.length, 2, 'a refused broadcast frees its coins');
 });
+
+test('refund sweep: after an unclear broadcast the same saved transaction is re-sent, and the lock opens only once it is confirmed', async () => {
+  const c = setup(); const { id, esc } = await newDeal(c); const sat = Math.round(Number(esc.payAmount) * 1e8);
+  c.state.utxos = [{ txid: 'd'.repeat(64), vout: 0, value: sat, status: { confirmed: true, block_height: 1000 } }];
+  c.state.broadcastMode = 'timeout'; await assert.rejects(() => c.w.sweep(id, RECV), (e) => e.uncertain);
+  const hex = wstate(c, id).payout_hex; assert.ok(hex); assert.equal(wstate(c, id).payout_state, 'sweeping');
+  c.state.broadcastMode = 'ok'; await c.w.scan(c.emit); assert.equal(c.state.broadcasts.at(-1), hex, 'identical transaction re-sent'); assert.equal(wstate(c, id).payout_state, 'sweeping');
+  c.state.txConf = 1; await c.w.scan(c.emit); assert.equal(wstate(c, id).payout_state, 'swept');
+  const u = setup(); const d2 = await newDeal(u); u.db.prepare("UPDATE ltc_wallet SET payout_state='sweeping', payout_at=?").run(new Date(Date.now() - 6 * 60e3).toISOString());
+  await u.w.scan(u.emit); assert.equal(wstate(u, d2.id).payout_state, null, 'an abandoned claim with nothing signed is released');
+});

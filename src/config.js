@@ -7,7 +7,14 @@ export const LIVE_ACK = 'I_ACCEPT_SELF_CUSTODY_RISK_OF_HOLDING_USER_FUNDS';
 export function loadConfig(e = env) {
   const warnings = [];
   // A number from the environment: a typo falls back to the default with a clear warning, never to NaN (which would silently disable a limit).
-  const num = (name, def, min = 0) => { const raw = e[name]; if (raw == null || String(raw).trim() === '') return def; const n = Number(raw); if (!Number.isFinite(n) || n < min) { const w = `${name}="${String(raw).slice(0, 20)}" is not a valid number (minimum ${min}); using ${def}.`; if (!warnings.includes(w)) warnings.push(w); return def; } return n; };
+  // Safe number from the environment. Empty -> the default. Not a finite number, below `min` or above `max` -> the default plus a clear warning, so a typo can never become NaN/Infinity/negative and silently switch a safety limit off.
+  const num = (name, def, min = 0, max = Number.MAX_SAFE_INTEGER) => {
+    const raw = e[name]; if (raw == null || String(raw).trim() === '') return def;
+    const n = Number(String(raw).trim());
+    if (!Number.isFinite(n) || n < min || n > max) { const w = `${name}="${String(raw).slice(0, 20)}" is not a valid number (allowed ${min} to ${max}); using the default ${def}.`; if (!warnings.includes(w)) warnings.push(w); return def; }
+    return n;
+  };
+  const payDaily = num('STATUS_PAY_DAILY', 0.2, 0, 100);
   const requestedMode = (e.NEXORA_MODE || 'demo').toLowerCase();
   let mode = 'demo';
   if (requestedMode === 'live') {
@@ -28,10 +35,10 @@ export function loadConfig(e = env) {
     },
     vouchTargetId: (e.VOUCH_TARGET_ID === 'off' ? '' : e.VOUCH_TARGET_ID || '1388903925184331848'), // who traders vouch for with the vouch bot (the middleman); VOUCH_TARGET_ID=off hides the vouch card
     autoRoleId: (e.AUTO_ROLE_ID === 'off' ? '' : e.AUTO_ROLE_ID || '1573327824188735658'), // given to every member, new and existing (set AUTO_ROLE_ID=off to disable)
-    port: Number(e.PORT || 8080),
+    port: num('PORT', 8080, 1, 65535),
     dataDir: e.DATA_DIR || './data',
-    backupIntervalHours: Number(e.BACKUP_INTERVAL_HOURS || 6),
-    backupKeep: Number(e.BACKUP_KEEP || 28),
+    backupIntervalHours: num('BACKUP_INTERVAL_HOURS', 6, 0.25, 720),
+    backupKeep: Math.floor(num('BACKUP_KEEP', 28, 1, 1000)),
     channels: {
       dealCategory: e.DEAL_CATEGORY_ID,
       disputeCategory: e.DISPUTE_CATEGORY_ID,
@@ -59,23 +66,23 @@ export function loadConfig(e = env) {
       apiUrl: e.LTC_API_URL?.trim().replace(/\/$/, '') || null,
       mnemonic: e.LTC_MNEMONIC?.trim() || null,
       treasury: e.LTC_TREASURY_ADDRESS?.trim() || null,
-      confirmations: num('LTC_CONFIRMATIONS', 2, 1),
-      payoutConfirmations: num('PAYOUT_CONFIRMATIONS', 1, 1), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
-      maxDealUsd: num('LTC_MAX_DEAL_USD', 100, 1),
-      tolerance: Number(e.LTC_UNDERPAY_TOLERANCE || 0.005),
+      confirmations: Math.floor(num('LTC_CONFIRMATIONS', 2, 1, 100)),
+      payoutConfirmations: Math.floor(num('PAYOUT_CONFIRMATIONS', 1, 1, 100)), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
+      maxDealUsd: num('LTC_MAX_DEAL_USD', 100, 1, 1e6),
+      tolerance: num('LTC_UNDERPAY_TOLERANCE', 0.005, 0, 0.1),
     },
-    maxDealUsd: e.MAX_DEAL_USD ? num('MAX_DEAL_USD', 100, 1) : num('LTC_MAX_DEAL_USD', 100, 1),
+    maxDealUsd: e.MAX_DEAL_USD ? num('MAX_DEAL_USD', 100, 1, 1e6) : num('LTC_MAX_DEAL_USD', 100, 1, 1e6),
     coins: { enabled: list(e.ENABLED_COINS || 'LTC').map((x) => x.toUpperCase()) }, // panel keys, e.g. LTC,ETH,USDT-ERC20,USDC-ERC20,USDT-BEP20,SOL
-    evm: { treasury: e.EVM_TREASURY_ADDRESS?.trim() || null, tolerance: Number(e.LTC_UNDERPAY_TOLERANCE || 0.005),
-      conf: { ethereum: Number(e.ETH_CONFIRMATIONS || 6), bsc: Number(e.BSC_CONFIRMATIONS || 15) },
+    evm: { treasury: e.EVM_TREASURY_ADDRESS?.trim() || null, tolerance: num('LTC_UNDERPAY_TOLERANCE', 0.005, 0, 0.1),
+      conf: { ethereum: Math.floor(num('ETH_CONFIRMATIONS', 6, 1, 500)), bsc: Math.floor(num('BSC_CONFIRMATIONS', 15, 1, 500)) },
       rpcs: { ...(e.ETH_RPC_URL ? { ethereum: list(e.ETH_RPC_URL) } : {}), ...(e.BSC_RPC_URL ? { bsc: list(e.BSC_RPC_URL) } : {}) } },
     sol: { treasury: e.SOL_TREASURY_ADDRESS?.trim() || null, ...(e.SOL_RPC_URL ? { rpcs: list(e.SOL_RPC_URL) } : {}) },
     ownerUserIds: [...new Set(['1388903925184331848', ...list(e.OWNER_USER_IDS)])], // the owner has no limit on deals or tickets
     statusRoleId: e.STATUS_ROLE_ID || '1574324490236596314',
     statusPay: {
-      dailyCents: Math.round(Number(e.STATUS_PAY_DAILY ?? 0.2) * 100), weekBonusCents: Math.round(Number(e.STATUS_PAY_WEEK_BONUS ?? 1.2) * 100),
-      minPayoutCents: Math.round(Number(e.STATUS_MIN_PAYOUT ?? e.STATUS_PAY_DAILY ?? 0.2) * 100),
-      autoMaxCents: Math.round(Number(e.STATUS_AUTO_MAX ?? 10) * 100), // payouts above this wait for staff instead of being sent by the bot
+      dailyCents: Math.round(payDaily * 100), weekBonusCents: Math.round(num('STATUS_PAY_WEEK_BONUS', 1.2, 0, 1000) * 100),
+      minPayoutCents: Math.round(num('STATUS_MIN_PAYOUT', payDaily, 0, 100) * 100),
+      autoMaxCents: Math.round(num('STATUS_AUTO_MAX', 10, 0, 1000) * 100), // payouts above this wait for staff instead of being sent by the bot
     },
     statusPhrase: (e.STATUS_PHRASE ?? '.gg/nexora').trim().replace(/^\./, '').toLowerCase(),
     prefix: (e.COMMAND_PREFIX || '.').trim().slice(0, 3) || '.',
@@ -93,10 +100,10 @@ export function loadConfig(e = env) {
       apiKey: e.PROVIDER_API_KEY,
       webhookSecret: e.PROVIDER_WEBHOOK_SECRET || e.DEMO_WEBHOOK_SECRET,
     },
-    fee: { threshold: Number(e.FEE_THRESHOLD_USD || 50), usd: Number(e.FEE_USD || 2), percentOver: Number(e.FEE_PERCENT_OVER_USD || 250), percent: Number(e.FEE_PERCENT || 2) },
+    fee: { threshold: num('FEE_THRESHOLD_USD', 50, 0, 1e6), usd: num('FEE_USD', 2, 0, 1000), percentOver: num('FEE_PERCENT_OVER_USD', 250, 0, 1e6), percent: num('FEE_PERCENT', 2, 0, 50) },
     feeAssets: (e.FEE_ASSETS ?? 'USDT,USDC').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean), // only these coins pay the service fee
-    releaseDelaySec: Number(e.RELEASE_DELAY_SEC || 60),
-    privacyChoiceSec: Number(e.PRIVACY_CHOICE_SEC ?? 180), // how long the completed-deal post waits for both traders to pick Show on Profile / Keep Anonymous
+    releaseDelaySec: num('RELEASE_DELAY_SEC', 60, 1, 3600),
+    privacyChoiceSec: num('PRIVACY_CHOICE_SEC', 180, 0, 3600), // how long the completed-deal post waits for both traders to pick Show on Profile / Keep Anonymous
     brandLogo: e.BRAND_LOGO_URL,
   };
 }

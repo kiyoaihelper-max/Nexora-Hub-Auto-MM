@@ -183,6 +183,21 @@ test('config: bad numbers fall back to safe defaults with a clear warning instea
   assert.ok(c.warnings.some((w) => /LTC_MAX_DEAL_USD/.test(w)) && c.warnings.some((w) => /PAYOUT_CONFIRMATIONS/.test(w)));
   assert.equal(loadConfig({ PAYOUT_CONFIRMATIONS: '3' }).ltc.payoutConfirmations, 3);
 });
+test('config: every numeric variable rejects garbage, negatives, Infinity and out-of-range values, and falls back to its documented default', () => {
+  const defaults = loadConfig({});
+  const pick = (c) => [c.port, c.backupIntervalHours, c.backupKeep, c.ltc.confirmations, c.ltc.payoutConfirmations, c.ltc.maxDealUsd, c.ltc.tolerance, c.maxDealUsd, c.evm.conf.ethereum, c.evm.conf.bsc, c.evm.tolerance,
+    c.statusPay.dailyCents, c.statusPay.weekBonusCents, c.statusPay.minPayoutCents, c.statusPay.autoMaxCents, c.fee.threshold, c.fee.usd, c.fee.percentOver, c.fee.percent, c.releaseDelaySec, c.privacyChoiceSec];
+  const names = ['PORT', 'BACKUP_INTERVAL_HOURS', 'BACKUP_KEEP', 'LTC_CONFIRMATIONS', 'PAYOUT_CONFIRMATIONS', 'LTC_MAX_DEAL_USD', 'LTC_UNDERPAY_TOLERANCE', 'MAX_DEAL_USD', 'ETH_CONFIRMATIONS', 'BSC_CONFIRMATIONS',
+    'STATUS_PAY_DAILY', 'STATUS_PAY_WEEK_BONUS', 'STATUS_MIN_PAYOUT', 'STATUS_AUTO_MAX', 'FEE_THRESHOLD_USD', 'FEE_USD', 'FEE_PERCENT_OVER_USD', 'FEE_PERCENT', 'RELEASE_DELAY_SEC', 'PRIVACY_CHOICE_SEC'];
+  for (const bad of ['abc', '-1', 'Infinity', '-Infinity', 'NaN', '1e999', '99999999999']) for (const n of names) {
+    const c = loadConfig({ [n]: bad }); assert.ok(c.warnings.some((w) => w.includes(n)), `${n}=${bad} warns`);
+    assert.deepEqual(pick(c), pick(defaults), `${n}=${bad} keeps every limit at its default`);
+    for (const v of pick(c)) assert.ok(Number.isFinite(v) && v >= 0, `${n}=${bad} left a finite non-negative value`);
+  }
+  assert.equal(loadConfig({ ETH_CONFIRMATIONS: '12', BSC_CONFIRMATIONS: '30', PORT: '9000' }).evm.conf.ethereum, 12); assert.equal(loadConfig({ BSC_CONFIRMATIONS: '30' }).evm.conf.bsc, 30);
+  assert.equal(loadConfig({ STATUS_PAY_DAILY: '0.5' }).statusPay.dailyCents, 50); assert.equal(loadConfig({ STATUS_PAY_DAILY: '0' }).statusPay.dailyCents, 0);
+  assert.equal(loadConfig({ ETH_CONFIRMATIONS: '0' }).evm.conf.ethereum, 6, 'zero confirmations is not allowed');
+});
 test('demo and live never mix: a live event cannot touch a demo deal, a simulated one cannot touch a live deal', () => {
   const demo = new DealService(openDb(':memory:'), { mode: 'demo' }); const live = new DealService(openDb(':memory:'), { mode: 'live' });
   for (const [svc, simulated] of [[demo, false], [live, true]]) {
