@@ -168,6 +168,7 @@ export class LtcWallet {
     return { scanned: deals.length };
   }
   async #scanDeal(d, tip, emit) {
+    if (d.payout_state === 'sweeping') return this.#trackSweep(d);
     if (['sending', 'signed', 'broadcast'].includes(d.payout_state)) return this.#trackPayout(d, tip, emit); // a payout is under way: only follow it, never start another
     const utxos = await this.#utxos(d.pay_address);
     const confOf = (u) => (u.status?.confirmed ? tip - u.status.block_height + 1 : 0);
@@ -232,6 +233,19 @@ export class LtcWallet {
       this.db.prepare("UPDATE ltc_wallet SET payout_error=? WHERE deal_id=?").run(msg, dealId); // unclear (timeout): keep 'signed', the same transaction is sent again next scan
       audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: `${what}.uncertain`, dealId, detail: { error: msg } });
       log.warn('ltc payout broadcast unclear; the same signed transaction will be re-sent', { deal: dealId, err: msg });
+    }
+  }
+  /** A refund that is locked in 'sweeping' (an unclear broadcast, or a crash): re-send the SAME saved transaction, and unlock only when the chain settles it. */
+  async #trackSweep(d) {
+    const w = this.db.prepare('SELECT payout_txid, payout_hex, payout_at FROM ltc_wallet WHERE deal_id=?').get(d.id);
+    if (!w.payout_hex) { if (Date.now() - Date.parse(w.payout_at ?? 0) > 5 * 60e3) this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL WHERE deal_id=? AND payout_state='sweeping'").run(d.id); return; } // nothing was signed: nothing can have been sent
+    const conf = await this.#txConf(w.payout_txid);
+    if (conf != null && conf >= 1) { this.db.prepare("UPDATE ltc_wallet SET payout_state='swept' WHERE deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.recovered', dealId: d.id, detail: { txid: w.payout_txid } }); return; }
+    try { await this.#broadcast(w.payout_hex); }
+    catch (e) {
+      const msg = String(e?.message ?? e);
+      if (/already (known|in|exists)|txn-already|already in block/i.test(msg)) return;
+      if (/rejected/i.test(msg) && conf == null) { this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_hex=NULL, payout_txid=NULL WHERE deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.rejected', dealId: d.id, detail: { error: msg.slice(0, 200) } }); }
     }
   }
   /** Follow a payout that is already under way (also what runs after a crash or restart). */

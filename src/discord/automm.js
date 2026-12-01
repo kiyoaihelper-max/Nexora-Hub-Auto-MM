@@ -433,7 +433,8 @@ export function armRelease(ctx, id) {
 export async function fireRelease(ctx, id) {
   const r = await ctx.limiter.once(`fire:${id}`, async () => {
     const d = ctx.deals.releaseDue(id); if (!d) return 'skipped';
-    ctx.deals.markReleased(id); // sender's release is approved; payout waits for the receiver's address
+    const released = ctx.deals.markReleased(id); // sender's release is approved; payout waits for the receiver's address
+    if (!released) return 'skipped'; // cancelled, disputed or already released between the check and the update: nothing is sent, nothing is audited as released
     audit(ctx.db, { actor: 'system', action: 'release.sent_to_provider', dealId: id, detail: { by: d.release_by } });
     await ctx.provider.requestRelease(d);
     return 'sent';
@@ -622,7 +623,9 @@ export async function refundYes(i, ctx, id, raw) {
     const url = ctx.provider.explorerTx?.(txid, d);
     await i.channel.send(ui.asCard({ content: `<@${d.sender_id}> <@${d.receiver_id}>`, embeds: [ui.base(ctx.cfg, 'Deal cancelled and refunded', `${short ? 'The sender cancelled after sending less than the deal amount.' : 'Both traders agreed to cancel.'} The funds were sent back to the sender.\n\n**Refund address:** \`${addr}\`\n**TXID:** \`${txid}\`${url ? `\n[View on explorer](${url})` : ''}`)], allowedMentions: { users: [d.sender_id, d.receiver_id] } }));
   } catch (e) {
-    ctx.db.prepare("UPDATE cancel_req SET state='address', address=NULL WHERE deal_id=? AND state='refunding'").run(id);
+    // Only a definite failure re-opens the request. If the refund may already have been broadcast, it stays 'refunding' (locked) so nobody can send it twice.
+    if (!e?.uncertain) ctx.db.prepare("UPDATE cancel_req SET state='address', address=NULL WHERE deal_id=? AND state='refunding'").run(id);
+    else audit(ctx.db, { actor: 'system', action: 'cancel.refund_uncertain', dealId: id, detail: { error: String(e.message ?? e).slice(0, 200) } });
     log.error('refund failed', { deal: id, err: String(e?.message ?? e) });
     await i.channel.send(ui.asCard({ content: `<@${d.sender_id}>`, embeds: [ui.base(ctx.cfg, 'Refund failed', `${e instanceof UserError || e?.userFacing ? e.message : 'The refund could not be sent. Nothing was moved. Type your address again to retry, or ask an admin.'}`, ui.BRAND.red)], allowedMentions: { users: [d.sender_id] } }));
   }

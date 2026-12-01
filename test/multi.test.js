@@ -27,14 +27,14 @@ function evmRpc() {
     gasPrice: async () => s.gasPrice, code: async () => '0x', findTransfer: async () => null,
     nonce: async (a) => s.nonces.get(a) ?? 0,
     broadcast: async (hex) => {
-      if (s.failSend && s.sent.length >= s.failSend.after) throw new Error('rpc timeout');
+      if (s.failSend && s.sent.length >= s.failSend.after) throw new Error(s.failSend.msg ?? 'rpc timeout');
       const tx = EthTx.from(hex); const gas = tx.gasLimit * tx.gasPrice; const from = tx.from;
       s.nonces.set(from, tx.nonce + 1); s.bal.set(from, get(s.bal, from) - gas);
       if (tx.data === '0x') { s.bal.set(from, get(s.bal, from) - tx.value); s.bal.set(tx.to, get(s.bal, tx.to) + tx.value); }
       else { const [to, amt] = ERC20.decodeFunctionData('transfer', tx.data); s.tok.set(from, get(s.tok, from) - amt); s.tok.set(to, get(s.tok, to) + amt); }
       s.sent.push({ from, to: tx.to, value: tx.value, data: tx.data, nonce: tx.nonce, hash: tx.hash }); if (s.autoMine) s.mined.add(tx.hash); return tx.hash;
     },
-    status: async (h) => (s.mined.has(h) ? { mined: true, success: true, confirmations: s.depth ?? 99 } : { mined: false }),
+    status: async (h) => { if (s.statusFail) throw new Error('rpc down'); return (s.mined.has(h) ? { mined: true, success: true, confirmations: s.depth === undefined ? 99 : s.depth } : { mined: false }); },
   };
   return { s, rpc };
 }
@@ -46,7 +46,7 @@ function setup(asset, network, { send = '27.00', receive = '25.00', ethPrice = 2
   const d = svc.create({ creator: A, partner: B, robloxA: 'Alice_1', robloxB: 'Bob22', item: 'Dominus', amount: '25.00', currency: 'USD', asset, network });
   svc.confirm(d.id, B);
   db.prepare('UPDATE deals SET send_usd=?, receive_usd=?, sender_id=?, receiver_id=? WHERE id=?').run(send, receive, A, B, d.id);
-  return { cfg, db, svc, w, s, emit, id: d.id, deal: { id: d.id, asset, network, send_usd: send } };
+  return { cfg, db, svc, w, s, rpc, emit, id: d.id, deal: { id: d.id, asset, network, send_usd: send } };
 }
 const activate = async (c) => { const esc = await c.w.createEscrow(c.deal); c.svc.activate(c.id, { provider: c.w.name, reference: esc.reference, channelId: '5', address: esc.address, payAmount: esc.payAmount, rateUsd: esc.rateUsd }); return esc; };
 const release = (c, addr) => c.db.prepare('UPDATE deals SET released_at=?, payout_address=? WHERE id=?').run(new Date().toISOString(), addr, c.id);
@@ -79,12 +79,74 @@ test('EVM payout: completes only at PAYOUT_CONFIRMATIONS depth', async () => {
   c.s.depth = 2; await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'verification_pending', 'mined but too shallow');
   c.s.depth = 3; await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'completed');
 });
-test('EVM payout: when the fee leg fails after the receiver leg was sent, the receiver is never paid a second time', async () => {
+const legRows = (c) => c.db.prepare('SELECT idx, role, hash, raw, state FROM evm_legs WHERE deal_id=? ORDER BY idx').all(c.id);
+const wallet2 = (c) => new EvmWallet(c.cfg, c.db, { mnemonic: { mnemonic: MN, source: 'env' }, rpcFor: () => c.rpc, fetchImpl: price(2000) }); // a "restarted" process over the same database
+test('EVM payout: both legs are stored signed before anything is broadcast, and tracked separately', async () => {
+  const c = setup('ETH', 'ethereum'); await evmFunded(c); c.s.failSend = { after: 0 }; // every broadcast times out
+  await c.w.scan(c.emit);
+  const legs = legRows(c); assert.deepEqual(legs.map((l) => [l.role, l.state]), [['receiver', 'signed'], ['fee', 'signed']]); assert.equal(c.s.sent.length, 0);
+  assert.equal(c.db.prepare('SELECT payout_state FROM xwallet WHERE deal_id=?').get(c.id).payout_state, 'paying');
+  c.s.failSend = null; await c.w.scan(c.emit);
+  assert.deepEqual(c.s.sent.map((t) => t.hash), legs.map((l) => l.hash), 'the stored transactions were sent, nothing new was built');
+  assert.equal(c.db.prepare('SELECT payout_state FROM xwallet WHERE deal_id=?').get(c.id).payout_state, 'broadcast');
+});
+test('EVM payout: a timeout on the fee leg never re-pays the receiver; the same fee transaction is re-sent', async () => {
   const c = setup('ETH', 'ethereum'); await evmFunded(c);
   c.s.failSend = { after: 1 }; await c.w.scan(c.emit);
-  assert.equal(c.s.sent.length, 1); assert.equal(c.db.prepare("SELECT payout_state FROM xwallet WHERE deal_id=?").get(c.id).payout_state, 'broadcast');
-  c.s.failSend = null; await c.w.scan(c.emit); await c.w.scan(c.emit);
-  assert.equal(c.s.sent.length, 1, 'no retry re-pays the receiver');
+  const before = legRows(c); assert.deepEqual(before.map((l) => l.state), ['sent', 'signed']); assert.equal(c.s.sent.length, 1);
+  await c.w.scan(c.emit); await c.w.scan(c.emit); assert.equal(c.s.sent.length, 1, 'still only the receiver leg');
+  c.s.failSend = null; await c.w.scan(c.emit);
+  assert.equal(c.s.sent.length, 2); assert.equal(c.s.sent[0].hash, before[0].hash); assert.equal(c.s.sent[1].hash, before[1].hash, 'the fee leg is the identical stored transaction');
+  c.s.sent.forEach((t) => c.s.mined.add(t.hash)); await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'completed');
+  assert.equal(c.s.sent.length, 2, 'never paid twice');
+});
+test('EVM payout: a crash after signing resumes from the stored legs on restart', async () => {
+  const c = setup('ETH', 'ethereum'); await evmFunded(c); c.s.failSend = { after: 0 }; await c.w.scan(c.emit); const stored = legRows(c);
+  c.s.failSend = null; await wallet2(c).scan(c.emit);
+  assert.deepEqual(c.s.sent.map((t) => t.hash), stored.map((l) => l.hash)); assert.equal(c.s.sent.length, 2);
+  // a claim that never stored anything (crash while signing) is released only after a while
+  const c2 = setup('ETH', 'ethereum'); await evmFunded(c2);
+  c2.db.prepare("UPDATE xwallet SET payout_state='sending', payout_at=?").run(new Date().toISOString()); await c2.w.scan(c2.emit); assert.equal(c2.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'sending');
+  c2.db.prepare('UPDATE xwallet SET payout_at=?').run(new Date(Date.now() - 6 * 60e3).toISOString()); await c2.w.scan(c2.emit); await c2.w.scan(c2.emit);
+  assert.equal(c2.s.sent.length, 2, 'released, then paid once');
+});
+test('EVM payout: a fee leg the network refuses puts the deal in an explicit partial state; only that leg is signed again, after the receiver leg is mined', async () => {
+  const c = setup('ETH', 'ethereum'); await evmFunded(c);
+  c.s.failSend = { after: 1, msg: 'insufficient funds for gas * price + value' }; await c.w.scan(c.emit); await c.w.scan(c.emit);
+  assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'partial'); assert.deepEqual(legRows(c).map((l) => l.state), ['sent', 'rejected']);
+  const receiver = legRows(c)[0].hash; c.s.failSend = null; await c.w.scan(c.emit); assert.equal(c.s.sent.length, 1, 'not re-signed while the receiver leg is not mined'); assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'partial');
+  assert.notEqual(c.svc.get(c.id).status, 'completed');
+  c.s.mined.add(receiver); await c.w.scan(c.emit); await c.w.scan(c.emit);
+  assert.equal(c.s.sent.length, 2); assert.equal(c.s.sent[0].hash, receiver); assert.equal(c.s.sent[1].to, c.w.treasury);
+  c.s.sent.forEach((t) => c.s.mined.add(t.hash)); await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'completed');
+  assert.equal(c.s.sent.filter((t) => t.to === RECV_EVM).length, 1, 'the receiver was paid exactly once');
+});
+test('EVM confirmations: unknown depth or an unreadable RPC never completes a deal; every leg must be deep enough', async () => {
+  const c = setup('ETH', 'ethereum'); await evmFunded(c); await c.w.scan(c.emit); c.s.sent.forEach((t) => c.s.mined.add(t.hash));
+  c.s.depth = undefined; c.s.depth = null; await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'verification_pending', 'no depth reported');
+  c.s.depth = NaN; await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'verification_pending');
+  c.s.depth = 99; c.s.statusFail = true; await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'verification_pending', 'RPC down: fail safe');
+  c.s.statusFail = false; c.s.mined.delete(c.s.sent[1].hash); await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'verification_pending', 'one leg still unmined');
+  c.s.mined.add(c.s.sent[1].hash); await c.w.scan(c.emit); assert.equal(c.svc.get(c.id).status, 'completed');
+});
+test('EVM refund: a timeout keeps the refund locked and persisted; the same bytes are re-sent; repeated requests are refused', async () => {
+  const c = setup('ETH', 'ethereum'); const esc = await activate(c); c.s.bal.set(esc.address, 13500000000000000n);
+  c.s.failSend = { after: 0 }; await assert.rejects(() => c.w.sweep(c.id, RECV_EVM), (e) => e.uncertain === true && /may already have been sent/.test(e.message));
+  const [leg] = legRows(c); assert.equal(leg.role, 'refund'); assert.equal(leg.state, 'signed'); assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'sweeping');
+  c.s.failSend = null; await assert.rejects(() => c.w.sweep(c.id, RECV_EVM), /already in progress/); assert.equal(c.s.sent.length, 0, 'a repeated request sends nothing');
+  await wallet2(c).scan(c.emit); // restart: the stored refund is re-sent, identical
+  assert.equal(c.s.sent.length, 1); assert.equal(c.s.sent[0].hash, leg.hash);
+  assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'sweeping', 'still locked until mined');
+  c.s.mined.add(leg.hash); await wallet2(c).scan(c.emit); assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, 'swept');
+  await assert.rejects(() => c.w.sweep(c.id, RECV_EVM), /already|in progress|no funds/);
+});
+test('EVM refund: a definite refusal, or a crash before signing, releases the lock; nothing is left half done', async () => {
+  const c = setup('ETH', 'ethereum'); const esc = await activate(c); c.s.bal.set(esc.address, 13500000000000000n);
+  c.s.failSend = { after: 0, msg: 'insufficient funds' }; await assert.rejects(() => c.w.sweep(c.id, RECV_EVM), /refused/);
+  assert.equal(c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, null); assert.equal(legRows(c).length, 0);
+  c.s.failSend = null; const h = await c.w.sweep(c.id, RECV_EVM); assert.match(h, /^0x/); assert.equal(c.s.sent.length, 1);
+  const c2 = setup('ETH', 'ethereum'); await activate(c2); c2.db.prepare("UPDATE xwallet SET payout_state='sweeping', payout_at=?").run(new Date(Date.now() - 6 * 60e3).toISOString());
+  await c2.w.scan(c2.emit); assert.equal(c2.db.prepare('SELECT payout_state FROM xwallet').get().payout_state, null, 'an abandoned claim (nothing signed) is released');
 });
 test('ETH: underpayment never funds, and bad or contract payout addresses are refused', async () => {
   const c = setup('ETH', 'ethereum'); const esc = await activate(c);
@@ -122,12 +184,12 @@ test('USDC on Ethereum uses 6 decimals; owner refund sweeps tokens once', async 
 });
 
 function solRpc() {
-  const s = { bal: new Map(), fin: new Map(), sent: [], confirmed: new Set(), height: 10 };
+  const s = { bal: new Map(), fin: new Map(), sent: [], confirmed: new Set(), provisional: new Set(), failed: new Set(), seen: new Set(), height: 10 };
   return { s, rpc: {
     balance: async (a, commit) => (commit === 'finalized' ? (s.fin.get(a) ?? 0n) : (s.bal.get(a) ?? 0n)),
     latestSig: async () => 'depositsig', blockhash: async () => ({ blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 100 }), blockHeight: async () => s.height,
     send: async (raw) => { if (s.failSend) throw new Error('rpc timeout'); const tx = SolTx.from(raw); const sig = `sig${s.sent.length}`; s.sent.push({ sig, outs: tx.instructions.map((i) => { const t = SystemInstruction.decodeTransfer(i); return { to: t.toPubkey.toBase58(), lamports: t.lamports, from: t.fromPubkey.toBase58() }; }) }); return sig; },
-    status: async (sig) => (s.confirmed.has(sig) ? { confirmed: true, err: false } : null),
+    status: async (sig) => { if (s.statusFail) throw new Error('rpc down'); if (s.failed?.has(sig)) return { confirmed: true, finalized: false, err: true }; if (s.confirmed.has(sig)) return { confirmed: true, finalized: true, err: false }; if (s.provisional?.has(sig)) return { confirmed: true, finalized: false, err: false }; if (s.seen?.has(sig)) return { confirmed: false, finalized: false, err: false }; return null; },
   } };
 }
 test('SOL: deal address, finalized funding, one transaction pays receiver and fee address, completes after confirmation', async () => {
@@ -186,4 +248,39 @@ test('SOL payout: a timed-out send keeps the saved signature and never builds a 
   await w.scan(emit); await w.scan(emit); assert.equal(row().payout_txid, sig, 'no new transaction while the first may still land'); assert.equal(s.sent.length, 0);
   s.failSend = false; s.confirmed.add(sig); await w.scan(emit); assert.equal(svc.get(d.id).status, 'completed');
   assert.equal(s.sent.length, 0, 'nothing was ever sent twice');
+});
+
+async function solReleased() {
+  const cfg = cfgOf(); const db = openDb(':memory:'); const svc = new DealService(db, { mode: 'live' }); const { s, rpc } = solRpc();
+  const mk = () => new SolWallet(cfg, db, { mnemonic: { mnemonic: MN, source: 'env' }, rpc, fetchImpl: price(100) });
+  const w = mk(); const emit = (ev) => svc.applyProviderEvent(ev);
+  const d = svc.create({ creator: A, partner: B, robloxA: 'Alice_1', robloxB: 'Bob22', item: 'Dominus', amount: '25.00', currency: 'USD', asset: 'SOL', network: 'solana' });
+  svc.confirm(d.id, B); db.prepare('UPDATE deals SET send_usd=?, receive_usd=?, sender_id=?, receiver_id=? WHERE id=?').run('27.00', '25.00', A, B, d.id);
+  const esc = await w.createEscrow({ id: d.id, send_usd: '27.00' }); svc.activate(d.id, { provider: w.name, reference: esc.reference, channelId: '5', address: esc.address, payAmount: esc.payAmount, rateUsd: esc.rateUsd });
+  s.bal.set(esc.address, 270000000n); s.fin.set(esc.address, 270000000n); await w.scan(emit); await w.scan(emit);
+  db.prepare('UPDATE deals SET released_at=?, payout_address=? WHERE id=?').run(new Date().toISOString(), RECV_SOL, d.id);
+  const row = () => db.prepare('SELECT payout_state, payout_txid, payout_extra FROM xwallet WHERE deal_id=?').get(d.id);
+  return { cfg, db, svc, s, rpc, w, mk, emit, d, esc, row };
+}
+test('SOL payout finality: pending, processed, confirmed-but-not-finalized and unreadable never complete; only finalized does; a failed transaction fails the payout', async () => {
+  const c = await solReleased(); await c.w.scan(c.emit); const sig = c.row().payout_txid; assert.equal(c.row().payout_state, 'broadcast');
+  await c.w.scan(c.emit); assert.equal(c.svc.get(c.d.id).status, 'verification_pending', 'not visible on chain yet');
+  c.s.seen.add(sig); await c.w.scan(c.emit); assert.equal(c.svc.get(c.d.id).status, 'verification_pending', 'processed only');
+  c.s.seen.delete(sig); c.s.provisional.add(sig); await c.w.scan(c.emit); assert.equal(c.svc.get(c.d.id).status, 'verification_pending', 'confirmed (optimistic) is not final');
+  c.s.statusFail = true; await c.w.scan(c.emit); assert.equal(c.svc.get(c.d.id).status, 'verification_pending', 'RPC down: fail safe'); c.s.statusFail = false;
+  c.s.confirmed.add(sig); await c.w.scan(c.emit); assert.equal(c.svc.get(c.d.id).status, 'completed', 'finalized completes');
+  const f = await solReleased(); await f.w.scan(f.emit); const fsig = f.row().payout_txid; f.s.failed.add(fsig); await f.w.scan(f.emit);
+  assert.equal(f.row().payout_state, 'failed'); assert.notEqual(f.svc.get(f.d.id).status, 'completed');
+});
+test('SOL refund: an unclear send keeps the refund locked with its signature; a restart follows it to finality; an expired blockhash releases the lock', async () => {
+  const c = await solReleased(); c.db.prepare('UPDATE deals SET released_at=NULL, payout_address=NULL WHERE id=?').run(c.d.id);
+  c.s.failSend = true; await assert.rejects(() => c.w.sweep(c.d.id, RECV_SOL), (e) => e.uncertain === true && /may already have been sent/.test(e.message));
+  const sig = c.row().payout_txid; assert.ok(sig); assert.equal(c.row().payout_state, 'sweeping'); c.s.failSend = false;
+  await assert.rejects(() => c.w.sweep(c.d.id, RECV_SOL), /already in progress/); assert.equal(c.s.sent.length, 0);
+  const w2 = c.mk(); await w2.scan(c.emit); assert.equal(c.row().payout_state, 'sweeping', 'unknown on chain, blockhash still valid: stay locked');
+  c.s.provisional.add(sig); await w2.scan(c.emit); assert.equal(c.row().payout_state, 'sweeping', 'not final yet');
+  c.s.provisional.delete(sig); c.s.confirmed.add(sig); await w2.scan(c.emit); assert.equal(c.row().payout_state, 'swept');
+  const e = await solReleased(); e.db.prepare('UPDATE deals SET released_at=NULL, payout_address=NULL WHERE id=?').run(e.d.id); e.s.failSend = true;
+  await assert.rejects(() => e.w.sweep(e.d.id, RECV_SOL), (x) => x.uncertain); e.s.failSend = false; e.s.height = 1000;
+  await e.mk().scan(e.emit); assert.equal(e.row().payout_state, null, 'the blockhash expired and it never landed: it can no longer land, so the lock is released');
 });

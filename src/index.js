@@ -105,4 +105,10 @@ if (hasToken) boot(3); else log.warn('DISCORD_TOKEN not set: running HTTP/health
 // Fail fast on unknown errors so Railway restarts the process.
 process.on('unhandledRejection', (e) => log.error('unhandledRejection', e));
 process.on('uncaughtException', (e) => { log.error('uncaughtException', e); process.exit(1); });
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { log.info(`${s}: shutting down`); try { db.close(); } catch {} process.exit(0); });
+// Graceful shutdown: let in-flight handlers finish for a moment, flush the WAL into the main database file, then close it. Payouts that were mid-way are recovered from the database on the next start.
+let stopping = false;
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => {
+  if (stopping) return; stopping = true; log.info(`${s}: shutting down`);
+  setTimeout(() => { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* best effort */ } try { db.close(); } catch { /* already closed */ } process.exit(0); }, 1500);
+  setTimeout(() => process.exit(0), 4000).unref?.();
+});
