@@ -143,6 +143,13 @@ export class SolWallet {
     const last = Number(JSON.parse(d.payout_extra ?? '{}').lastValid ?? 0);
     if (!st && last && (await this.rpc.blockHeight()) > last + 5) { this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='sol' AND deal_id=? AND payout_state='sweeping'").run(d.id); audit(this.db, { category: 'provider', actor: 'sol-wallet', action: 'sweep.expired', dealId: d.id, detail: { sig: d.payout_txid } }); } // its blockhash expired and it never landed: it can never land now
   }
+  /** confirmed (finalized) | pending (accepted, waiting for finality) | uncertain (signed, not known to be accepted) | failed (lock released) | none. */
+  refundStatus(dealId) {
+    const w = this.db.prepare("SELECT payout_state, payout_txid, payout_extra FROM xwallet WHERE family='sol' AND deal_id=?").get(dealId); if (!w) return { status: 'none' };
+    if (w.payout_state === 'swept') return { status: 'confirmed', txid: w.payout_txid };
+    if (w.payout_state === 'sweeping') { let sent = false; try { sent = !!JSON.parse(w.payout_extra ?? '{}').sent; } catch { /* unreadable: treat as unknown */ } return { status: w.payout_txid && !sent ? 'uncertain' : 'pending', txid: w.payout_txid ?? undefined }; }
+    return { status: w.payout_state == null ? 'failed' : 'none' };
+  }
   async #send(kp, outs) {
     const { blockhash, lastValidBlockHeight } = await this.rpc.blockhash();
     const tx = new Transaction({ feePayer: kp.publicKey, recentBlockhash: blockhash });
@@ -191,7 +198,8 @@ export class SolWallet {
       this.db.prepare("UPDATE xwallet SET payout_txid=?, payout_extra=? WHERE family='sol' AND deal_id=?").run(built.sig, JSON.stringify({ lastValid: built.lastValidBlockHeight }), dealId); // saved before sending
       signed = true;
       const sig = (await this.rpc.send(built.tx.serialize())) || built.sig;
-      this.db.prepare("UPDATE xwallet SET payout_state='swept', payout_txid=? WHERE family='sol' AND deal_id=?").run(sig, dealId);
+      // Accepted by the RPC is NOT done: the refund stays 'sweeping' (locked) until #trackClaim sees it FINALIZED.
+      this.db.prepare("UPDATE xwallet SET payout_txid=?, payout_extra=? WHERE family='sol' AND deal_id=?").run(sig, JSON.stringify({ lastValid: built.lastValidBlockHeight, sent: true }), dealId);
       return sig;
     } catch (e) {
       if (signed) { // it may have reached the network: stay locked so a refund is never sent twice

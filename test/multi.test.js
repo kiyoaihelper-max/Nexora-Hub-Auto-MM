@@ -34,7 +34,7 @@ function evmRpc() {
       else { const [to, amt] = ERC20.decodeFunctionData('transfer', tx.data); s.tok.set(from, get(s.tok, from) - amt); s.tok.set(to, get(s.tok, to) + amt); }
       s.sent.push({ from, to: tx.to, value: tx.value, data: tx.data, nonce: tx.nonce, hash: tx.hash }); if (s.autoMine) s.mined.add(tx.hash); return tx.hash;
     },
-    status: async (h) => { if (s.statusFail) throw new Error('rpc down'); return (s.mined.has(h) ? { mined: true, success: true, confirmations: s.depth === undefined ? 99 : s.depth } : { mined: false }); },
+    status: async (h) => { if (s.statusFail) throw new Error('rpc down'); return (s.mined.has(h) ? { mined: true, success: !(s.reverted && s.reverted.has(h)), confirmations: s.depth === undefined ? 99 : s.depth } : { mined: false }); },
   };
   return { s, rpc };
 }
@@ -283,4 +283,38 @@ test('SOL refund: an unclear send keeps the refund locked with its signature; a 
   const e = await solReleased(); e.db.prepare('UPDATE deals SET released_at=NULL, payout_address=NULL WHERE id=?').run(e.d.id); e.s.failSend = true;
   await assert.rejects(() => e.w.sweep(e.d.id, RECV_SOL), (x) => x.uncertain); e.s.failSend = false; e.s.height = 1000;
   await e.mk().scan(e.emit); assert.equal(e.row().payout_state, null, 'the blockhash expired and it never landed: it can no longer land, so the lock is released');
+});
+
+// ---- refund completion: accepted by the RPC is not done ----
+const ws = (c) => c.db.prepare('SELECT payout_state FROM xwallet').get().payout_state;
+test('EVM refund: accepted by the RPC stays pending; confirmed only when mined at the required depth; missing depth and RPC outages never confirm', async () => {
+  const c = setup('ETH', 'ethereum'); c.cfg.ltc.payoutConfirmations = 3; const esc = await activate(c); c.s.bal.set(esc.address, 13500000000000000n);
+  const h = await c.w.sweep(c.id, RECV_EVM); assert.match(h, /^0x/);
+  assert.equal(ws(c), 'sweeping'); assert.equal(c.w.refundStatus(c.id).status, 'pending');
+  await c.w.scan(c.emit); assert.equal(c.w.refundStatus(c.id).status, 'pending', 'not mined yet');
+  c.s.mined.add(h); c.s.depth = 2; await c.w.scan(c.emit); assert.equal(c.w.refundStatus(c.id).status, 'pending', 'mined but too shallow');
+  c.s.depth = NaN; await c.w.scan(c.emit); assert.equal(c.w.refundStatus(c.id).status, 'pending', 'unknown depth is never enough');
+  c.s.depth = 99; c.s.statusFail = true; await c.w.scan(c.emit); assert.equal(c.w.refundStatus(c.id).status, 'pending', 'RPC timeout never confirms'); c.s.statusFail = false;
+  await assert.rejects(() => c.w.sweep(c.id, RECV_EVM), /already|in progress|no funds/, 'duplicate request refused while pending'); assert.equal(c.s.sent.length, 1);
+  c.s.depth = 3; await wallet2(c).scan(c.emit); assert.equal(c.w.refundStatus(c.id).status, 'confirmed'); assert.equal(ws(c), 'swept');
+});
+test('EVM refund: a mined revert is failed, releases the lock and allows a new refund; an uncertain send is reported separately', async () => {
+  const c = setup('ETH', 'ethereum'); const esc = await activate(c); c.s.bal.set(esc.address, 13500000000000000n);
+  const h = await c.w.sweep(c.id, RECV_EVM); c.s.mined.add(h); c.s.reverted = new Set([h]); await c.w.scan(c.emit);
+  assert.equal(c.w.refundStatus(c.id).status, 'failed'); assert.equal(ws(c), null); assert.equal(legRows(c).length, 0);
+  c.s.reverted = null; c.s.bal.set(esc.address, 13500000000000000n); const h2 = await c.w.sweep(c.id, RECV_EVM); assert.notEqual(h2, undefined); assert.equal(c.w.refundStatus(c.id).status, 'pending');
+  const u = setup('ETH', 'ethereum'); const e2 = await activate(u); u.s.bal.set(e2.address, 13500000000000000n); u.s.failSend = { after: 0 };
+  await assert.rejects(() => u.w.sweep(u.id, RECV_EVM), (e) => e.uncertain); assert.equal(u.w.refundStatus(u.id).status, 'uncertain');
+});
+test('SOL refund: accepted by the RPC stays pending until FINALIZED; an on-chain error is failed and releases the lock', async () => {
+  const c = await solReleased(); c.db.prepare('UPDATE deals SET released_at=NULL, payout_address=NULL WHERE id=?').run(c.d.id);
+  const sig = await c.w.sweep(c.d.id, RECV_SOL); assert.ok(sig);
+  assert.equal(c.row().payout_state, 'sweeping'); assert.equal(c.w.refundStatus(c.d.id).status, 'pending');
+  c.s.provisional.add(sig); await c.mk().scan(c.emit); assert.equal(c.w.refundStatus(c.d.id).status, 'pending', 'processed/confirmed is not finalized');
+  c.s.statusFail = true; await c.mk().scan(c.emit); assert.equal(c.w.refundStatus(c.d.id).status, 'pending', 'RPC timeout never finalizes'); c.s.statusFail = false;
+  await assert.rejects(() => c.w.sweep(c.d.id, RECV_SOL), /already in progress/); assert.equal(c.s.sent.length, 1, 'duplicate request sends nothing');
+  c.s.provisional.delete(sig); c.s.confirmed.add(sig); await c.mk().scan(c.emit); assert.equal(c.w.refundStatus(c.d.id).status, 'confirmed'); assert.equal(c.row().payout_state, 'swept');
+  const f = await solReleased(); f.db.prepare('UPDATE deals SET released_at=NULL, payout_address=NULL WHERE id=?').run(f.d.id);
+  const fs = await f.w.sweep(f.d.id, RECV_SOL); f.s.failed.add(fs); await f.mk().scan(f.emit);
+  assert.equal(f.w.refundStatus(f.d.id).status, 'failed'); assert.equal(f.row().payout_state, null);
 });

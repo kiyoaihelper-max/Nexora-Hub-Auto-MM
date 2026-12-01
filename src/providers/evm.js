@@ -245,7 +245,20 @@ export class EvmWallet {
     if (!leg) { if (Date.now() - Date.parse(d.payout_at ?? 0) > 5 * 60e3) this.db.prepare("UPDATE xwallet SET payout_state=NULL WHERE family='evm' AND deal_id=? AND payout_state='sweeping'").run(d.id); return; } // never signed: nothing can have been sent
     if (leg.state === 'signed') { const r = await this.#pushLeg(d.id, leg, rpc); if (r === 'rejected') { this.db.prepare('DELETE FROM evm_legs WHERE deal_id=? AND role=\'refund\'').run(d.id); this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='evm' AND deal_id=? AND payout_state='sweeping'").run(d.id); return; } if (r !== 'sent') return; }
     let st; try { st = await rpc.status(leg.hash); } catch { return; }
-    if (st?.mined && st.success) { this.db.prepare("UPDATE xwallet SET payout_state='swept', payout_txid=? WHERE family='evm' AND deal_id=?").run(leg.hash, d.id); audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'sweep.recovered', dealId: d.id, detail: { hash: leg.hash } }); }
+    if (st?.mined && st.success === false) { // mined but reverted: the funds did not move, so the lock is released and a new refund may be requested
+      this.db.prepare('DELETE FROM evm_legs WHERE deal_id=? AND role=\'refund\'').run(d.id); this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='evm' AND deal_id=? AND payout_state='sweeping'").run(d.id);
+      audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'sweep.reverted', dealId: d.id, detail: { hash: leg.hash } }); return;
+    }
+    if (st?.mined && st.success === true && Number.isFinite(st.confirmations) && st.confirmations >= this.cfg.ltc.payoutConfirmations) { // missing depth is never enough
+      this.db.prepare("UPDATE xwallet SET payout_state='swept', payout_txid=? WHERE family='evm' AND deal_id=?").run(leg.hash, d.id); audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'sweep.confirmed', dealId: d.id, detail: { hash: leg.hash } });
+    }
+  }
+  /** confirmed | pending (accepted, waiting for depth) | uncertain (stored, not known to be accepted) | failed (lock released) | none. */
+  refundStatus(dealId) {
+    const w = this.db.prepare("SELECT payout_state, payout_txid FROM xwallet WHERE family='evm' AND deal_id=?").get(dealId); if (!w) return { status: 'none' };
+    if (w.payout_state === 'swept') return { status: 'confirmed', txid: w.payout_txid };
+    if (w.payout_state === 'sweeping') { const leg = this.#legs(dealId).find((l) => l.role === 'refund'); return { status: leg?.state === 'signed' ? 'uncertain' : 'pending', txid: leg?.hash }; }
+    return { status: w.payout_state == null ? 'failed' : 'none' };
   }
 
   async #sign(node, chainId, { to, value = 0n, data = '0x', gasLimit, gasPrice, nonce }) {
@@ -346,7 +359,7 @@ export class EvmWallet {
       });
       stored = true; leg = this.#legs(dealId)[0];
       const r = await this.#pushLeg(dealId, leg, rpc);
-      if (r === 'sent') { this.db.prepare("UPDATE xwallet SET payout_state='swept' WHERE family='evm' AND deal_id=?").run(dealId); return hash; }
+      if (r === 'sent') return hash; // accepted by the network is NOT done: it stays 'sweeping' (locked) until #trackSweep sees it mined at the required depth
       if (r === 'rejected') { this.db.prepare('DELETE FROM evm_legs WHERE deal_id=?').run(dealId); this.db.prepare("UPDATE xwallet SET payout_state=NULL, payout_txid=NULL WHERE family='evm' AND deal_id=?").run(dealId); throw new Error('The network refused the refund transaction. Nothing was sent. Try again.'); }
       const err = new Error('The refund may already have been sent. It is locked so it cannot be sent twice: the same transaction is re-sent automatically, and staff must check the deal address before anything else happens.'); err.userFacing = true; err.uncertain = true; throw err;
     } catch (e) {

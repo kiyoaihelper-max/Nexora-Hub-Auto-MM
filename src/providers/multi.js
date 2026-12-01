@@ -33,6 +33,7 @@ export class MultiProvider {
   payoutInfo(id) { return this.#byId(id).payoutInfo(id); }
   acceptShort(id) { return this.#byId(id).acceptShort(id); }
   sweep(id, to) { return this.#byId(id).sweep(id, to); }
+  refundStatus(id) { const w = this.#byId(id); return w.refundStatus ? w.refundStatus(id) : { status: 'confirmed' }; }
   explorerTx(txid, deal) { return this.#for(deal).explorerTx(txid, deal); }
   async scan(emit) { for (const w of [this.ltc, this.evm, this.sol]) await w.scan(emit); }
   start(emit) { this.ltc.start(emit); this.evm.start(emit); this.sol.start(emit); }
