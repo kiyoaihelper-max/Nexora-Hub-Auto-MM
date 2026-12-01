@@ -58,7 +58,7 @@ export class LtcWallet {
     db.exec(`CREATE TABLE IF NOT EXISTS ltc_wallet(idx INTEGER PRIMARY KEY, deal_id TEXT UNIQUE NOT NULL, address TEXT UNIQUE NOT NULL,
       expected_sat INTEGER, required_conf INTEGER, rate_usd TEXT, funded INTEGER NOT NULL DEFAULT 0, seen_txids TEXT NOT NULL DEFAULT '[]',
       payout_state TEXT, payout_txid TEXT, payout_error TEXT, created_at TEXT NOT NULL)`);
-    try { db.exec('ALTER TABLE ltc_wallet ADD COLUMN payout_sat INTEGER'); } catch { /* column already exists */ }
+    for (const col of ['payout_sat INTEGER', 'payout_hex TEXT', 'payout_at TEXT']) { try { db.exec(`ALTER TABLE ltc_wallet ADD COLUMN ${col}`); } catch { /* column already exists */ } }
     this.treasury = cfg.ltc.treasury || this.#addr(this.#key(1, 0));
     this.validateAddress(this.treasury);
   }
@@ -113,6 +113,14 @@ export class LtcWallet {
       const j = await r.json().catch(() => ({})); if (!r.ok || !j.tx?.hash) throw new Error(`broadcast rejected: ${JSON.stringify(j).slice(0, 160)}`); return j.tx.hash;
     });
   }
+  /** Confirmations of one transaction: a number (0 = in the mempool), or null when no backend knows it. */
+  async #txConf(txid) {
+    try {
+      return await this.#chain(async (b) => { const st = await this.#get(b, `/tx/${txid}/status`); return st.confirmed ? (await this.#tip()) - st.block_height + 1 : 0; },
+        async (b) => Number((await this.#get(b, `/tx/${txid}`)).confirmations ?? 0),
+        async (b) => Number((await this.#get(b, `/txs/${txid}`)).confirmations ?? 0));
+    } catch { return null; }
+  }
   async rate() {
     const sources = [
       async () => (await (await this.fetch('https://api.coinbase.com/v2/prices/LTC-USD/spot', { signal: AbortSignal.timeout(8000) })).json()).data.amount,
@@ -153,12 +161,14 @@ export class LtcWallet {
     const tip = await this.#tip();
     const deals = this.db.prepare(`SELECT d.*, w.expected_sat, w.required_conf AS wreq, w.rate_usd AS wrate, w.payout_state, w.payout_txid, w.funded
       FROM deals d JOIN ltc_wallet w ON w.deal_id=d.id WHERE d.mode='live' AND d.status IN ('awaiting_provider','verification_pending')`).all();
+    for (const d of deals) d.payout_at = this.db.prepare('SELECT payout_at FROM ltc_wallet WHERE deal_id=?').get(d.id)?.payout_at;
     for (const d of deals) {
       try { await this.#scanDeal(d, tip, emit); } catch (e) { log.error(`ltc scan failed for ${d.id}: ${e?.message ?? e}`); }
     }
     return { scanned: deals.length };
   }
   async #scanDeal(d, tip, emit) {
+    if (['sending', 'signed', 'broadcast'].includes(d.payout_state)) return this.#trackPayout(d, tip, emit); // a payout is under way: only follow it, never start another
     const utxos = await this.#utxos(d.pay_address);
     const confOf = (u) => (u.status?.confirmed ? tip - u.status.block_height + 1 : 0);
     const total = utxos.reduce((s, u) => s + u.value, 0);
@@ -183,31 +193,67 @@ export class LtcWallet {
       await this.#payout(d, utxos, emit);
     }
   }
-  /** Build, sign and broadcast the payout. Guarded by a DB flag so a deal can never be paid out twice. */
+  /** Payout life cycle: NULL -> sending (claimed) -> signed (the exact transaction is saved) -> broadcast (the network has it) -> completed once it has
+   *  `payoutConfirmations`. The signed transaction is saved BEFORE it is broadcast, so every retry sends the very same transaction, which cannot pay twice. */
   async #payout(d, utxos, emit) {
-    const claim = this.db.prepare("UPDATE ltc_wallet SET payout_state='sending' WHERE deal_id=? AND payout_state IS NULL").run(d.id);
+    const claim = this.db.prepare("UPDATE ltc_wallet SET payout_state='sending', payout_at=? WHERE deal_id=? AND payout_state IS NULL").run(new Date().toISOString(), d.id);
     if (!claim.changes) return;
+    let signed = false;
     try {
       const rate = Number(d.wrate);
       const feeSat = Math.max(0, Math.round(((Number(d.send_usd) - Number(d.receive_usd)) / rate) * SAT));
-      const outs = [{ address: d.payout_address, key: 'receiver' }];
       const treasurySat = feeSat >= DUST ? feeSat : 0;
-      const txid = await this.#sendAll(d, utxos, treasurySat);
-      this.db.prepare("UPDATE ltc_wallet SET payout_state='broadcast', payout_txid=? WHERE deal_id=?").run(txid, d.id);
-      audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'payout.broadcast', dealId: d.id, detail: { txid, to: d.payout_address, treasurySat, outs: outs.length } });
-      emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address });
+      const tx = await this.#buildSigned(d, utxos, treasurySat, d.payout_address);
+      this.db.prepare("UPDATE ltc_wallet SET payout_state='signed', payout_txid=?, payout_hex=?, payout_sat=? WHERE deal_id=?").run(tx.txid, tx.hex, tx.toSat, d.id);
+      signed = true;
+      audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'payout.signed', dealId: d.id, detail: { txid: tx.txid, to: d.payout_address, treasurySat } });
+      await this.#pushPayout(d.id, tx.hex, 'payout');
     } catch (e) {
-      this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_error=? WHERE deal_id=?").run(String(e.message ?? e).slice(0, 300), d.id);
+      if (signed) return; // the signed transaction is saved; #pushPayout and #trackPayout deal with the outcome
+      this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_error=? WHERE deal_id=?").run(String(e.message ?? e).slice(0, 300), d.id); // nothing was signed or sent: safe to try again
       audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'payout.failed', dealId: d.id, detail: { error: String(e.message ?? e).slice(0, 300) } });
-      log.error('ltc payout failed (will retry)', { deal: d.id, err: String(e) });
+      log.error('ltc payout failed before signing (will retry)', { deal: d.id, err: String(e) });
     }
+  }
+  /** Broadcast the saved transaction. "Already known" counts as sent. A network rejection clears it (it can never confirm); anything unclear keeps it for a safe rebroadcast. */
+  async #pushPayout(dealId, hex, what) {
+    try {
+      const txid = await this.#broadcast(hex);
+      this.db.prepare("UPDATE ltc_wallet SET payout_state='broadcast', payout_txid=COALESCE(?,payout_txid), payout_at=? WHERE deal_id=? AND payout_state IN ('signed','broadcast')").run(txid || null, new Date().toISOString(), dealId);
+      audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: `${what}.broadcast`, dealId, detail: { txid } });
+    } catch (e) {
+      const msg = String(e?.message ?? e).slice(0, 300);
+      if (/already (known|in|exists)|txn-already|already in block/i.test(msg)) { this.db.prepare("UPDATE ltc_wallet SET payout_state='broadcast', payout_at=? WHERE deal_id=? AND payout_state IN ('signed','broadcast')").run(new Date().toISOString(), dealId); return; }
+      if (/rejected/i.test(msg)) { // the network refused it: it is not and will not be on chain, so a fresh payout may be built
+        this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_hex=NULL, payout_txid=NULL, payout_error=? WHERE deal_id=? AND payout_state='signed'").run(msg, dealId);
+        audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: `${what}.rejected`, dealId, detail: { error: msg } });
+        log.error('ltc payout rejected by the network (will rebuild)', { deal: dealId, err: msg }); return;
+      }
+      this.db.prepare("UPDATE ltc_wallet SET payout_error=? WHERE deal_id=?").run(msg, dealId); // unclear (timeout): keep 'signed', the same transaction is sent again next scan
+      audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: `${what}.uncertain`, dealId, detail: { error: msg } });
+      log.warn('ltc payout broadcast unclear; the same signed transaction will be re-sent', { deal: dealId, err: msg });
+    }
+  }
+  /** Follow a payout that is already under way (also what runs after a crash or restart). */
+  async #trackPayout(d, tip, emit) {
+    const w = this.db.prepare('SELECT payout_state, payout_txid, payout_hex, payout_at FROM ltc_wallet WHERE deal_id=?').get(d.id);
+    const ageMs = Date.now() - Date.parse(w.payout_at ?? 0);
+    if (w.payout_state === 'sending') { // claimed but never saved a transaction (a crash): nothing can have been sent
+      if (ageMs > 5 * 60e3) { this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL WHERE deal_id=? AND payout_state='sending'").run(d.id); log.warn('ltc payout claim was abandoned; released', { deal: d.id }); }
+      return;
+    }
+    if (w.payout_state === 'signed') { if (w.payout_hex) await this.#pushPayout(d.id, w.payout_hex, 'payout'); return; }
+    const need = this.cfg.ltc.payoutConfirmations;
+    const conf = await this.#txConf(w.payout_txid);
+    if (conf != null && conf >= need) { emit({ id: eid('done', d.pay_address), type: 'escrow.completed', reference: d.pay_address, txid: w.payout_txid, confirmations: conf }); return; }
+    if ((conf == null || conf === 0) && w.payout_hex && ageMs > 10 * 60e3) await this.#pushPayout(d.id, w.payout_hex, 'payout'); // not on chain after a while: send the same transaction again
   }
   async #feeRate() {
     try { return Math.max(2, Number(await this.#chain(async (b) => (await this.#get(b, '/v1/fees/recommended')).halfHourFee, async (b) => Math.ceil(Number((await this.#get(b, '/estimatefee/2')).result) * 1e5))) || 2); } catch { return 5; }
   }
 
-  /** Spend every confirmed UTXO of the deal address: treasurySat to the treasury, the rest minus miner fee to `to`. */
-  async #sendAll(d, utxos, treasurySat, to = d.payout_address) {
+  /** Spend every UTXO of the deal address: treasurySat to the treasury, the rest minus miner fee to `to`. Returns the signed transaction; sends nothing. */
+  async #buildSigned(d, utxos, treasurySat, to) {
     const idx = this.db.prepare('SELECT idx FROM ltc_wallet WHERE deal_id=?').get(d.id).idx;
     const key = this.#key(0, idx);
     const kp = ECPair.fromPrivateKey(Buffer.from(key.privateKey), { network: this.n.net });
@@ -225,10 +271,8 @@ export class LtcWallet {
     psbt.addOutput({ address: this.validateAddress(to), value: toSat });
     if (treasurySat) psbt.addOutput({ address: this.treasury, value: treasurySat });
     psbt.signAllInputs(kp); psbt.finalizeAllInputs();
-    const hex = psbt.extractTransaction().toHex();
-    const txid = await this.#broadcast(hex);
-    this.db.prepare('UPDATE ltc_wallet SET payout_sat=? WHERE deal_id=?').run(toSat, d.id);
-    return txid;
+    const tx = psbt.extractTransaction();
+    return { hex: tx.toHex(), txid: tx.getId(), toSat };
   }
 
   // ---- status rewards wallet: m/84'/coin'/2'/0/0. The owner deposits LTC here; the bot pays status payouts from it. ----
@@ -238,7 +282,15 @@ export class LtcWallet {
     return { confirmedSat: u.filter((x) => x.status?.confirmed).reduce((s, x) => s + x.value, 0), pendingSat: u.filter((x) => !x.status?.confirmed).reduce((s, x) => s + x.value, 0) };
   }
   /** Send `cents` USD worth of LTC (at the current rate) from the rewards wallet. Uses confirmed coins only; change returns to the same address. */
-  async sendReward(to, cents) {
+  /** Rewards payouts run strictly one at a time, and every coin one of them spends is remembered (in the DB, so it survives a restart) until the chain has surely
+   *  caught up: two payouts can never pick the same coins, even when the chain API has not yet seen the first one in its mempool. */
+  sendReward(to, cents) {
+    const run = (this.#rewardQueue ?? Promise.resolve()).then(() => this.#sendReward(to, cents));
+    this.#rewardQueue = run.catch(() => {});
+    return run;
+  }
+  #rewardQueue = null;
+  async #sendReward(to, cents) {
     this.validateAddress(to);
     const rate = await this.rate();
     const sat = Math.ceil(((cents / 100) / rate) * SAT);
@@ -246,7 +298,10 @@ export class LtcWallet {
     const key = this.#key(2, 0);
     const kp = ECPair.fromPrivateKey(Buffer.from(key.privateKey), { network: this.n.net });
     const pay = bitcoin.payments.p2wpkh({ pubkey: Buffer.from(key.publicKey), network: this.n.net });
-    const utxos = (await this.#utxos(pay.address)).filter((u) => u.status?.confirmed).sort((a, b) => b.value - a.value);
+    this.db.exec('CREATE TABLE IF NOT EXISTS reward_spent (outpoint TEXT PRIMARY KEY, at TEXT NOT NULL)');
+    this.db.prepare('DELETE FROM reward_spent WHERE at < ?').run(new Date(Date.now() - 6 * 3600e3).toISOString());
+    const used = new Set(this.db.prepare('SELECT outpoint FROM reward_spent').all().map((r) => r.outpoint));
+    const utxos = (await this.#utxos(pay.address)).filter((u) => u.status?.confirmed && !used.has(`${u.txid}:${u.vout}`)).sort((a, b) => b.value - a.value);
     const feeRate = await this.#feeRate();
     const chosen = []; let sum = 0; let miner = 0;
     for (const u of utxos) { chosen.push(u); sum += u.value; miner = Math.ceil(Math.ceil(10.5 + 68 * chosen.length + 31 * 2) * feeRate); if (sum >= sat + miner) break; }
@@ -258,9 +313,15 @@ export class LtcWallet {
     psbt.addOutput({ address: to, value: sat });
     if (change >= DUST) psbt.addOutput({ address: pay.address, value: change });
     psbt.signAllInputs(kp); psbt.finalizeAllInputs();
+    const mark = this.db.prepare('INSERT OR REPLACE INTO reward_spent (outpoint, at) VALUES (?, ?)');
+    const now = new Date().toISOString(); for (const u of chosen) mark.run(`${u.txid}:${u.vout}`, now); // reserved before sending
     let txid;
     try { txid = await this.#broadcast(psbt.extractTransaction().toHex()); }
-    catch (e) { if (!/rejected/i.test(String(e?.message))) e.uncertain = true; throw e; } // a timeout may still have reached the network: never retry blindly
+    catch (e) {
+      if (/rejected/i.test(String(e?.message))) { const un = this.db.prepare('DELETE FROM reward_spent WHERE outpoint=?'); for (const u of chosen) un.run(`${u.txid}:${u.vout}`); } // refused: the coins are free again
+      else e.uncertain = true; // a timeout may still have reached the network: keep the coins reserved and never retry blindly
+      throw e;
+    } // a timeout may still have reached the network: never retry blindly
     try { audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'reward.broadcast', detail: { txid, to, sat, usdCents: cents } }); } catch { /* the coins are already sent */ }
     return { txid, sat, rate, url: this.explorerTx(txid) };
   }
@@ -270,14 +331,26 @@ export class LtcWallet {
     const d = this.db.prepare('SELECT d.*, w.payout_state FROM deals d JOIN ltc_wallet w ON w.deal_id=d.id WHERE d.id=?').get(dealId);
     if (!d) throw new Error('Not an LTC wallet deal.');
     if (d.payout_state === 'broadcast') throw new Error('This deal was already paid out.');
-    const claim = this.db.prepare("UPDATE ltc_wallet SET payout_state='sweeping' WHERE deal_id=? AND (payout_state IS NULL)").run(dealId);
+    const claim = this.db.prepare("UPDATE ltc_wallet SET payout_state='sweeping', payout_at=? WHERE deal_id=? AND (payout_state IS NULL)").run(new Date().toISOString(), dealId);
     if (!claim.changes) throw new Error('A payout is already in progress for this deal.');
+    let signed = false;
     try {
       const utxos = await this.#utxos(d.pay_address);
-      const txid = await this.#sendAll(d, utxos, 0, to);
+      const tx = await this.#buildSigned(d, utxos, 0, to);
+      this.db.prepare("UPDATE ltc_wallet SET payout_txid=?, payout_hex=?, payout_sat=? WHERE deal_id=?").run(tx.txid, tx.hex, tx.toSat, dealId); // saved before sending
+      signed = true;
+      const txid = (await this.#broadcast(tx.hex)) || tx.txid;
       this.db.prepare("UPDATE ltc_wallet SET payout_state='swept', payout_txid=? WHERE deal_id=?").run(txid, dealId);
       return txid;
-    } catch (e) { this.db.prepare('UPDATE ltc_wallet SET payout_state=NULL WHERE deal_id=?').run(dealId); throw e; }
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      if (signed && !/rejected/i.test(msg)) { // it may have reached the network: never build a second refund
+        audit(this.db, { category: 'provider', actor: 'ltc-wallet', action: 'sweep.uncertain', dealId, detail: { error: msg.slice(0, 300) } });
+        const err = new Error('The refund may already have been sent. It is locked so it cannot be sent twice; staff must check the deal address before anything else happens.'); err.userFacing = true; err.uncertain = true; throw err;
+      }
+      this.db.prepare("UPDATE ltc_wallet SET payout_state=NULL, payout_hex=NULL, payout_txid=NULL WHERE deal_id=? AND payout_state='sweeping'").run(dealId); // nothing was sent
+      throw e;
+    }
   }
 
   start(emit, everyMs = 20000) {

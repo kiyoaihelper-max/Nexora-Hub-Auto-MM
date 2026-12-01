@@ -58,6 +58,7 @@ export function loadConfig(e = env) {
       mnemonic: e.LTC_MNEMONIC?.trim() || null,
       treasury: e.LTC_TREASURY_ADDRESS?.trim() || null,
       confirmations: Number(e.LTC_CONFIRMATIONS || 2),
+      payoutConfirmations: Math.max(1, Number(e.PAYOUT_CONFIRMATIONS || 1)), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
       maxDealUsd: Number(e.LTC_MAX_DEAL_USD || 100),
       tolerance: Number(e.LTC_UNDERPAY_TOLERANCE || 0.005),
     },

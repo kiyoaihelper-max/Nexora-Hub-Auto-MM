@@ -12,13 +12,19 @@ import { ECPairFactory } from 'ecpair'; import * as ecc from 'tiny-secp256k1';
 const RECV = bitcoin.payments.p2wpkh({ pubkey: Buffer.from(ECPairFactory(ecc).makeRandom().publicKey), network: NETWORKS.testnet.net }).address;
 
 function setup({ utxos = [], tip = 1000 } = {}) {
-  const state = { utxos, tip, broadcasts: [] };
+  const state = { utxos, tip, broadcasts: [], txConf: null, broadcastMode: 'ok' }; // txConf: confirmations the payout transaction has (null = unknown to the chain)
   const fetchImpl = async (url, opts = {}) => {
     const u = String(url); const ok = (b) => ({ ok: true, status: 200, json: async () => b, text: async () => (typeof b === 'string' ? b : JSON.stringify(b)) });
     if (u.endsWith('/blocks/tip/height')) return ok(state.tip);
     if (u.includes('/utxo')) return ok(state.utxos);
     if (u.endsWith('/v1/fees/recommended')) return ok({ halfHourFee: 3 });
-    if (u.endsWith('/tx') && opts.method === 'POST') { state.broadcasts.push(opts.body); return ok('f'.repeat(64)); }
+    if (u.endsWith('/tx') && opts.method === 'POST') {
+      state.broadcasts.push(opts.body);
+      if (state.broadcastMode === 'timeout') throw new Error('The operation was aborted due to timeout');
+      if (state.broadcastMode === 'reject') return { ok: false, status: 400, text: async () => 'min relay fee not met' };
+      return ok('f'.repeat(64));
+    }
+    if (/\/tx\/[0-9a-f]{64}\/status$/.test(u)) { if (state.txConf == null) return { ok: false, status: 404, json: async () => ({}), text: async () => 'not found' }; return ok(state.txConf ? { confirmed: true, block_height: state.tip - state.txConf + 1 } : { confirmed: false }); }
     if (u.includes('coinbase')) return ok({ data: { amount: '50.00' } });
     throw new Error(`unmocked ${u}`);
   };
@@ -77,7 +83,11 @@ test('payout: waits for release + address, pays receiver and fee address once, n
   assert.equal(outs.length, 2); assert.equal(outs[0].addr, RECV); assert.equal(outs[1].addr, c.w.treasury);
   const feeSat = Math.round((2 / 50) * 1e8); assert.equal(outs[1].value, feeSat, '$2 fee at the locked rate');
   const minerFee = sat - outs[0].value - outs[1].value; assert.ok(minerFee > 0 && minerFee < 20000, `miner fee sane (${minerFee})`);
-  assert.equal(c.svc.get(id).status, 'completed');
+  assert.equal(c.svc.get(id).status, 'verification_pending', 'broadcast alone does not complete the deal');
+  assert.equal(c.db.prepare('SELECT payout_state FROM ltc_wallet WHERE deal_id=?').get(id).payout_state, 'broadcast');
+  c.state.txConf = 0; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'verification_pending', 'in the mempool is not confirmed');
+  c.state.txConf = 1; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed', 'completed once the payout has its confirmation');
+  assert.equal(c.state.broadcasts.length, 1, 'still exactly one payout transaction');
   { const info = c.w.payoutInfo(id); assert.equal(info.txid, 'f'.repeat(64)); assert.ok(Number(info.amount) > 0); assert.match(info.url, /tx\/f+/); }
   assert.equal(c.db.prepare('SELECT payout_state FROM ltc_wallet WHERE deal_id=?').get(id).payout_state, 'broadcast');
 });
@@ -88,7 +98,7 @@ test('a failed broadcast is retried, and a crash mid-send never double pays', as
   c.db.prepare("UPDATE deals SET released_at=?, payout_address=? WHERE id=?").run(new Date().toISOString(), RECV, id);
   const real = c.w.fetch; c.w.fetch = async (u, o) => (o?.method === 'POST' ? { ok: false, status: 400, text: async () => 'min relay fee not met' } : real(u, o));
   await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'verification_pending'); assert.equal(c.db.prepare('SELECT payout_state FROM ltc_wallet WHERE deal_id=?').get(id).payout_state, null);
-  c.w.fetch = real; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed');
+  c.w.fetch = real; await c.w.scan(c.emit); c.state.txConf = 1; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed');
   const c2 = setup(); const d2 = await newDeal(c2); c2.db.prepare("UPDATE ltc_wallet SET payout_state='sending' WHERE deal_id=?").run(d2.id);
   assert.equal(c2.db.prepare("UPDATE ltc_wallet SET payout_state='sending' WHERE deal_id=? AND payout_state IS NULL").run(d2.id).changes, 0, 'claim is exclusive');
 });
@@ -188,7 +198,75 @@ test('rewards wallet: its own address, pays the exact USD amount in LTC, returns
   assert.equal(tx.ins.length, 1, 'only the confirmed coin is spent'); assert.equal(tx.outs.length, 2);
   assert.equal(bitcoin.address.fromOutputScript(tx.outs[0].script, NETWORKS.testnet.net), RECV); assert.equal(tx.outs[0].value, 2_000_000);
   assert.equal(bitcoin.address.fromOutputScript(tx.outs[1].script, NETWORKS.testnet.net), addr); assert.ok(tx.outs[1].value > 2_900_000 && tx.outs[1].value < 3_000_000, 'change minus a small miner fee');
-  await assert.rejects(() => c.w.sendReward(RECV, 100000), (e) => e.insufficient?.haveSat === 5_000_000 && e.insufficient.needSat > 5_000_000 && /enough/.test(e.message));
+  await assert.rejects(() => c.w.sendReward(RECV, 100000), (e) => e.insufficient?.haveSat === 0 && e.insufficient.needSat > 2_000_000 && /enough/.test(e.message));
   await assert.rejects(() => c.w.sendReward('nope', 100), /valid Litecoin/);
   assert.equal(c.state.broadcasts.length, 1, 'failures send nothing');
+});
+
+const payoutReady = async (c, txid = 'e') => {
+  const { id, esc } = await newDeal(c); const sat = Math.round(Number(esc.payAmount) * 1e8);
+  c.state.tip = 1005; c.state.utxos = [{ txid: txid.repeat(64), vout: 0, value: sat, status: { confirmed: true, block_height: 1000 } }];
+  await c.w.scan(c.emit);
+  c.db.prepare('UPDATE deals SET released_at=?, payout_address=? WHERE id=?').run(new Date().toISOString(), RECV, id);
+  return id;
+};
+const wstate = (c, id) => c.db.prepare('SELECT payout_state, payout_txid, payout_hex, payout_at FROM ltc_wallet WHERE deal_id=?').get(id);
+
+test('payout: an unclear broadcast (timeout) never builds a second transaction, it re-sends the same signed one', async () => {
+  const c = setup(); const id = await payoutReady(c);
+  c.state.broadcastMode = 'timeout'; await c.w.scan(c.emit);
+  const w1 = wstate(c, id); assert.equal(w1.payout_state, 'signed'); assert.ok(w1.payout_hex, 'the signed transaction is saved before it is sent');
+  await c.w.scan(c.emit); await c.w.scan(c.emit);
+  assert.ok(c.state.broadcasts.length >= 2, 'it was re-sent'); assert.ok(c.state.broadcasts.every((h) => h === w1.payout_hex), 'every attempt is the identical transaction');
+  assert.equal(c.svc.get(id).status, 'verification_pending');
+  c.state.broadcastMode = 'ok'; await c.w.scan(c.emit); assert.equal(wstate(c, id).payout_state, 'broadcast');
+  c.state.txConf = 3; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed');
+  assert.equal(new Set(c.state.broadcasts).size, 1, 'one distinct transaction in total');
+});
+test('payout: "already known" counts as sent; a network rejection clears the saved transaction so a fresh one is built', async () => {
+  const c = setup(); const id = await payoutReady(c);
+  const real = c.w.fetch; c.w.fetch = async (u, o) => (o?.method === 'POST' ? { ok: false, status: 400, text: async () => 'txn-already-in-mempool' } : real(u, o));
+  await c.w.scan(c.emit); assert.equal(wstate(c, id).payout_state, 'broadcast');
+  const c2 = setup(); const id2 = await payoutReady(c2, 'f'); c2.state.broadcastMode = 'reject'; await c2.w.scan(c2.emit);
+  const w = wstate(c2, id2); assert.equal(w.payout_state, null); assert.equal(w.payout_hex, null);
+});
+test('restart recovery: a saved transaction is resumed, an abandoned claim is released, a broadcast payout keeps being watched', async () => {
+  const c = setup(); const id = await payoutReady(c); c.state.broadcastMode = 'timeout'; await c.w.scan(c.emit);
+  const hex = wstate(c, id).payout_hex; const sent = c.state.broadcasts.length;
+  const w2 = new LtcWallet(c.cfg, c.db, { fetchImpl: c.w.fetch, mnemonic: { mnemonic: MN, source: 'env' } }); c.state.broadcastMode = 'ok';
+  await w2.scan(c.emit); assert.equal(c.state.broadcasts.at(-1), hex, 'the restarted wallet re-sent the SAME transaction'); assert.equal(c.state.broadcasts.length, sent + 1);
+  assert.equal(wstate(c, id).payout_state, 'broadcast');
+  c.state.txConf = 2; await w2.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed');
+  // a claim that never saved a transaction (crash while signing) is released after a while, never earlier
+  const c3 = setup(); const id3 = await payoutReady(c3, 'a');
+  c3.db.prepare("UPDATE ltc_wallet SET payout_state='sending', payout_at=? WHERE deal_id=?").run(new Date().toISOString(), id3); await c3.w.scan(c3.emit); assert.equal(wstate(c3, id3).payout_state, 'sending');
+  c3.db.prepare('UPDATE ltc_wallet SET payout_at=? WHERE deal_id=?').run(new Date(Date.now() - 6 * 60e3).toISOString(), id3); await c3.w.scan(c3.emit); assert.equal(wstate(c3, id3).payout_state, null);
+});
+test('payout: PAYOUT_CONFIRMATIONS raises the bar before a deal completes', async () => {
+  const c = setup(); c.cfg.ltc.payoutConfirmations = 3; const id = await payoutReady(c);
+  await c.w.scan(c.emit); c.state.txConf = 2; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'verification_pending');
+  c.state.txConf = 3; await c.w.scan(c.emit); assert.equal(c.svc.get(id).status, 'completed');
+});
+test('refund sweep: an unclear broadcast locks the refund so it can never be sent twice', async () => {
+  const c = setup(); const { id, esc } = await newDeal(c); const sat = Math.round(Number(esc.payAmount) * 1e8);
+  c.state.utxos = [{ txid: 'd'.repeat(64), vout: 0, value: sat, status: { confirmed: true, block_height: 1000 } }];
+  c.state.broadcastMode = 'timeout';
+  await assert.rejects(() => c.w.sweep(id, RECV), (e) => e.uncertain && /may already have been sent/.test(e.message));
+  c.state.broadcastMode = 'ok'; const before = c.state.broadcasts.length;
+  await assert.rejects(() => c.w.sweep(id, RECV), /already in progress/); assert.equal(c.state.broadcasts.length, before, 'no second refund');
+});
+
+test('rewards: simultaneous payouts are serialized and never spend the same coin; an unclear broadcast keeps its coins reserved', async () => {
+  const utxo = (ch, v) => ({ txid: ch.repeat(64), vout: 0, value: v, status: { confirmed: true, block_height: 900 } });
+  const c = setup({ utxos: [utxo('a', 3_000_000), utxo('b', 3_000_000)] });
+  const [r1, r2] = await Promise.all([c.w.sendReward(RECV, 100), c.w.sendReward(RECV, 100)]);
+  assert.equal(c.state.broadcasts.length, 2);
+  const spent = c.state.broadcasts.flatMap((h) => bitcoin.Transaction.fromHex(h).ins.map((i) => `${Buffer.from(i.hash).reverse().toString('hex')}:${i.index}`));
+  assert.equal(new Set(spent).size, spent.length, 'no coin is spent twice'); assert.ok(r1.txid && r2.txid);
+  await assert.rejects(() => c.w.sendReward(RECV, 100), (e) => !!e.insufficient, 'both coins are reserved, the chain API still lists them');
+  const u = setup({ utxos: [utxo('c', 3_000_000)] }); u.state.broadcastMode = 'timeout';
+  await assert.rejects(() => u.w.sendReward(RECV, 100), (e) => e.uncertain === true);
+  u.state.broadcastMode = 'ok'; await assert.rejects(() => u.w.sendReward(RECV, 100), (e) => !!e.insufficient); assert.equal(u.state.broadcasts.length, 1, 'no second spend of a possibly-sent coin');
+  const r = setup({ utxos: [utxo('d', 3_000_000)] }); r.state.broadcastMode = 'reject';
+  await assert.rejects(() => r.w.sendReward(RECV, 100), /rejected|relay/); r.state.broadcastMode = 'ok'; await r.w.sendReward(RECV, 100); assert.equal(r.state.broadcasts.length, 2, 'a refused broadcast frees its coins');
 });
