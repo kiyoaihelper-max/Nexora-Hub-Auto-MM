@@ -177,6 +177,21 @@ test('config: demo by default; live needs the self-custody acknowledgement; LTC 
   assert.equal(c3.ltc.network, 'testnet'); assert.equal(c3.ltc.maxDealUsd, 100);
   assert.equal(selectProvider(loadConfig({}), openDb(':memory:')).mode, 'demo');
 });
+test('config: bad numbers fall back to safe defaults with a clear warning instead of NaN', () => {
+  const c = loadConfig({ LTC_MAX_DEAL_USD: 'abc', PAYOUT_CONFIRMATIONS: '0', LTC_CONFIRMATIONS: '-3' });
+  assert.equal(c.ltc.maxDealUsd, 100); assert.equal(c.ltc.payoutConfirmations, 1); assert.equal(c.ltc.confirmations, 2);
+  assert.ok(c.warnings.some((w) => /LTC_MAX_DEAL_USD/.test(w)) && c.warnings.some((w) => /PAYOUT_CONFIRMATIONS/.test(w)));
+  assert.equal(loadConfig({ PAYOUT_CONFIRMATIONS: '3' }).ltc.payoutConfirmations, 3);
+});
+test('demo and live never mix: a live event cannot touch a demo deal, a simulated one cannot touch a live deal', () => {
+  const demo = new DealService(openDb(':memory:'), { mode: 'demo' }); const live = new DealService(openDb(':memory:'), { mode: 'live' });
+  for (const [svc, simulated] of [[demo, false], [live, true]]) {
+    const d = svc.create({ creator: A, partner: B, robloxA: 'Alice_1', robloxB: 'Bob22', item: 'Dominus', amount: '25.00', currency: 'USD', asset: 'LTC', network: 'litecoin' }); svc.confirm(d.id, B);
+    svc.activate(d.id, { provider: 'x', reference: `ref-${simulated}`, channelId: '5' });
+    assert.equal(svc.applyProviderEvent({ id: `e-${simulated}`, type: 'escrow.funded', reference: `ref-${simulated}` }, { simulated }).outcome, 'mode_mismatch');
+    assert.equal(svc.get(d.id).escrow_status, 'pending');
+  }
+});
 test('slash command definitions and modals are valid discord.js payloads', async () => {
   const { definitions } = await import('../src/discord/commands.js');
   assert.deepEqual(definitions.map((d) => d.name).sort(), ['check', 'dealinfo', 'dispute', 'evidence', 'fees', 'giveaway', 'inviteboard', 'invites', 'leaderboard', 'messages', 'mydeals', 'panel', 'poll', 'rewards', 'role', 'rules', 'say', 'set-privacy', 'staff', 'stats', 'status', 'steal', 'supportpanel', 'tag', 'tags', 'testdone', 'ticket', 'totals', 'trust', 'vouch', 'welcome']);

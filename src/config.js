@@ -6,6 +6,8 @@ export const LIVE_ACK = 'I_ACCEPT_SELF_CUSTODY_RISK_OF_HOLDING_USER_FUNDS';
 
 export function loadConfig(e = env) {
   const warnings = [];
+  // A number from the environment: a typo falls back to the default with a clear warning, never to NaN (which would silently disable a limit).
+  const num = (name, def, min = 0) => { const raw = e[name]; if (raw == null || String(raw).trim() === '') return def; const n = Number(raw); if (!Number.isFinite(n) || n < min) { const w = `${name}="${String(raw).slice(0, 20)}" is not a valid number (minimum ${min}); using ${def}.`; if (!warnings.includes(w)) warnings.push(w); return def; } return n; };
   const requestedMode = (e.NEXORA_MODE || 'demo').toLowerCase();
   let mode = 'demo';
   if (requestedMode === 'live') {
@@ -57,12 +59,12 @@ export function loadConfig(e = env) {
       apiUrl: e.LTC_API_URL?.trim().replace(/\/$/, '') || null,
       mnemonic: e.LTC_MNEMONIC?.trim() || null,
       treasury: e.LTC_TREASURY_ADDRESS?.trim() || null,
-      confirmations: Number(e.LTC_CONFIRMATIONS || 2),
-      payoutConfirmations: Math.max(1, Number(e.PAYOUT_CONFIRMATIONS || 1)), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
-      maxDealUsd: Number(e.LTC_MAX_DEAL_USD || 100),
+      confirmations: num('LTC_CONFIRMATIONS', 2, 1),
+      payoutConfirmations: num('PAYOUT_CONFIRMATIONS', 1, 1), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
+      maxDealUsd: num('LTC_MAX_DEAL_USD', 100, 1),
       tolerance: Number(e.LTC_UNDERPAY_TOLERANCE || 0.005),
     },
-    maxDealUsd: Number(e.MAX_DEAL_USD || e.LTC_MAX_DEAL_USD || 100),
+    maxDealUsd: e.MAX_DEAL_USD ? num('MAX_DEAL_USD', 100, 1) : num('LTC_MAX_DEAL_USD', 100, 1),
     coins: { enabled: list(e.ENABLED_COINS || 'LTC').map((x) => x.toUpperCase()) }, // panel keys, e.g. LTC,ETH,USDT-ERC20,USDC-ERC20,USDT-BEP20,SOL
     evm: { treasury: e.EVM_TREASURY_ADDRESS?.trim() || null, tolerance: Number(e.LTC_UNDERPAY_TOLERANCE || 0.005),
       conf: { ethereum: Number(e.ETH_CONFIRMATIONS || 6), bsc: Number(e.BSC_CONFIRMATIONS || 15) },

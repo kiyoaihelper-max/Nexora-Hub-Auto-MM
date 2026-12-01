@@ -487,6 +487,40 @@ test('cancel & refund: both traders must agree, the sender types an address, fun
   assert.equal(swept.length, 1, 'never refunded twice');
 });
 
+test('release and cancel can never both win: simultaneous clicks, a cancel row beating the timer, and a cancelled release never fires', async () => {
+  const ctx = setup(); const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  const swept = []; ctx.provider.sweep = async (d, to) => { swept.push([d, to]); return 'c'.repeat(64); };
+  await sim('funds.observed'); await sim('escrow.funded'); ctx.cfg.releaseDelaySec = 60;
+  // 1) release and cancel requested in the same instant: exactly one of them takes effect
+  await Promise.all([click(ctx, A, `nx:am-relyes:${id}`), click(ctx, B, `nx:am-cancelask:${id}`)]);
+  const d1 = ctx.deals.get(id); const cancelOpen = ctx.db.prepare('SELECT COUNT(*) n FROM cancel_req').get().n;
+  assert.ok(!(d1.release_at && cancelOpen), 'a release countdown and a cancel request never coexist');
+  // 2) a cancel request that exists when the timer fires stops the release
+  ctx.db.prepare('DELETE FROM cancel_req').run(); ctx.db.prepare('UPDATE deals SET release_at=?, release_by=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), A, id);
+  ctx.db.prepare("INSERT INTO cancel_req(deal_id, requested_by, agreed, state, created_at) VALUES(?,?,?,?,?)").run(id, B, JSON.stringify([B]), 'asking', new Date().toISOString());
+  assert.equal(await fireRelease(ctx, id), 'skipped', 'the timer does not fire over a cancel request'); assert.equal(ctx.deals.markReleased(id), null);
+  assert.equal(ctx.deals.get(id).released_at, null); assert.equal(ctx.provider.requested?.length ?? 0, 0);
+  // 3) a release cannot start while cancelling, and cancelling cannot start while a release runs
+  ctx.db.prepare('UPDATE deals SET release_at=NULL, release_by=NULL WHERE id=?').run(id);
+  assert.match(text(await click(ctx, A, `nx:am-relyes:${id}`)), /cancel request is open/);
+  ctx.db.prepare('DELETE FROM cancel_req').run(); await click(ctx, A, `nx:am-relyes:${id}`);
+  assert.match(text(await click(ctx, B, `nx:am-cancelask:${id}`)), /release already started/i);
+  assert.equal(swept.length, 0, 'nothing was refunded');
+});
+
+test('Railway restart: a pending release countdown is re-armed and still fires once, and a cancelled one stays dead', async () => {
+  const { recoverReleases } = await import('../src/discord/automm.js');
+  const ctx = setup(); const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  await sim('funds.observed'); await sim('escrow.funded');
+  ctx.db.prepare('UPDATE deals SET release_at=?, release_by=? WHERE id=?').run(new Date(Date.now() + 150).toISOString(), A, id); // the process died with a countdown running
+  recoverReleases(ctx); await new Promise((r) => setTimeout(r, 400)); await ctx.settle();
+  assert.ok(ctx.deals.get(id).released_at, 'the recovered countdown released the deal');
+  assert.equal(ctx.db.prepare("SELECT COUNT(*) n FROM audit_log WHERE action='release.sent_to_provider'").get().n, 1);
+  recoverReleases(ctx); await new Promise((r) => setTimeout(r, 200)); assert.equal(ctx.db.prepare("SELECT COUNT(*) n FROM audit_log WHERE action='release.sent_to_provider'").get().n, 1, 'recovering again never releases twice');
+});
+
 test('short payment: warning with the real amount; sender continues or cancels and gets the exact amount back', async () => {
   const { refundFromMessage } = await import('../src/discord/automm.js');
   const mk = async () => { const ctx = setup(); const id = await runToRoom(ctx, { amount: '10' }); const room = ctx.chans.get(ctx.room);

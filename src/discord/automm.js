@@ -546,6 +546,7 @@ export async function cancelAsk(i, ctx, id) {
   if (!ctx.deals.isParty(d, i.user.id)) throw new UserError('Only the two traders in this deal can do that.');
   cancelable(d);
   const r = await locked(ctx, id, async () => {
+    cancelable(load(ctx, id)); // re-checked on the fresh deal: a release may have started since the check above
     if (cancelRow(ctx, id)) return false;
     ctx.db.prepare("INSERT INTO cancel_req(deal_id, requested_by, agreed, state, created_at) VALUES(?,?,?,?,?)").run(id, i.user.id, JSON.stringify([i.user.id]), 'asking', new Date().toISOString());
     audit(ctx.db, { actor: i.user.id, action: 'cancel.requested', dealId: id, detail: {} });
@@ -570,6 +571,7 @@ export async function cancelYes(i, ctx, id) {
   if (c.requested_by === i.user.id) throw new UserError('You already asked to cancel. The other trader must agree.');
   cancelable(d);
   await locked(ctx, id, async () => {
+    cancelable(load(ctx, id));
     ctx.db.prepare("UPDATE cancel_req SET state='address', agreed=? WHERE deal_id=? AND state='asking'").run(JSON.stringify([c.requested_by, i.user.id]), id);
     audit(ctx.db, { actor: i.user.id, action: 'cancel.agreed', dealId: id, detail: {} });
   });
@@ -612,7 +614,7 @@ export async function refundYes(i, ctx, id, raw) {
   if (!claim.changes) throw new UserError('This refund is already being processed, or was not agreed by both traders.');
   await i.update(ui.asCard({ content: null, embeds: [ui.base(ctx.cfg, 'Sending your refund', `Sending the funds to \`${addr}\`...`)], components: [], allowedMentions: { parse: [] } }));
   try {
-    cancelable(d);
+    cancelable(load(ctx, id)); // fresh read right before any funds move
     const short = d.short_state === 'pending';
     const txid = await ctx.provider.sweep(id, addr);
     ctx.db.prepare('DELETE FROM cancel_req WHERE deal_id=?').run(id);

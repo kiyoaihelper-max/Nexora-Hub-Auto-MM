@@ -102,10 +102,13 @@ export class DealService extends EventEmitter {
   /** Countdown elapsed: the sender's release is approved. The receiver must now supply a payout address. */
   markReleased(id) {
     const d = this.releaseDue(id); if (!d) return null;
+    let cancelled = false;
     this.db.tx(() => {
-      this.db.prepare('UPDATE deals SET released_at=?, release_at=NULL, updated_at=? WHERE id=? AND released_at IS NULL').run(now(), now(), id);
+      const r = this.db.prepare('UPDATE deals SET released_at=?, release_at=NULL, updated_at=? WHERE id=? AND released_at IS NULL AND release_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cancel_req WHERE deal_id=?)').run(now(), now(), id, id);
+      if (!r.changes) { cancelled = true; return; }
       audit(this.db, { actor: d.release_by, action: 'release.approved', dealId: id, detail: {} });
     });
+    if (cancelled) return null;
     this.#emit(id, 'released'); return this.get(id);
   }
   /** Receiver supplies the payout address once; it cannot be changed afterwards. */
@@ -125,7 +128,7 @@ export class DealService extends EventEmitter {
   /** Returns the deal if its countdown has elapsed and the release is still valid. */
   releaseDue(id) {
     const d = this.get(id);
-    if (!d?.release_at || d.released_at || d.status !== 'verification_pending' || d.escrow_status !== 'provider_confirmed') return null;
+    if (!d?.release_at || d.released_at || this.db.prepare('SELECT 1 FROM cancel_req WHERE deal_id=?').get(id) || d.status !== 'verification_pending' || d.escrow_status !== 'provider_confirmed') return null;
     return Date.parse(d.release_at) <= Date.now() + 250 ? d : null;
   }
 
