@@ -101,3 +101,7 @@ Earning from the status needs the role in `STATUS_ROLE_ID` (default `15743244902
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs `npm ci` and `npm test` (Node 22) on every push and pull request. Tests use mocked chains and in-memory databases only; no real funds are involved.
+
+## Owner manual release
+
+The owner (`1388903925184331848`, plus `OWNER_USER_IDS`) can reply to a deal's release message with `.release`. It releases the funded deal at once, without the sender's click or the countdown, and is recorded in the audit log as `release.owner_override`. The funds still go only to the receiver's confirmed address. It is refused while a cancel request is open, and a second `.release` never releases twice. Anyone else typing it gets no answer.

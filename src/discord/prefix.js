@@ -3,6 +3,7 @@
 import { route, staffOf, UserError } from './handlers.js';
 import * as ui from './ui.js';
 import { log } from '../logger.js';
+import { ownerReleaseFromMessage } from './automm.js';
 
 const PUBLIC = new Set(['trust', 'stats', 'help', 'leaderboard', 'messages', 'invites', 'inviteboard']);
 const ALIASES = { invite: 'invites', top: 'leaderboard', lb: 'leaderboard', msgs: 'messages', mymessages: 'messages', statuspanel: 'status', rewards: 'status' };
@@ -141,6 +142,12 @@ export async function commandFromMessage(msg, ctx) {
   if (!msg.guild || msg.author?.bot || typeof msg.content !== 'string' || !msg.content.startsWith(prefix)) return false;
   const body = msg.content.slice(prefix.length).replace(/^invites?\s+(?:leaderboard|lb|top)\s*$/i, 'inviteboard');
   const head = /^([a-z]+)(?:\s+|$)/i.exec(body); if (!head) return false;
+  if (head[1].toLowerCase() === 'release') { // owner-only manual release, as a reply to the release message; anyone else gets no answer (other bots share the prefix)
+    if (!(ctx.cfg.ownerUserIds ?? []).includes(msg.author.id)) return false;
+    try { await ownerReleaseFromMessage(msg, ctx); }
+    catch (e) { const t = e instanceof UserError || e?.name === 'DealError' ? e.message : (log.error('owner release failed', e), 'Something went wrong on our side.'); await msg.reply({ embeds: [ui.errorEmbed(ctx.cfg, t)], allowedMentions: { repliedUser: false } }).catch(() => {}); }
+    return true;
+  }
   const typed = head[1].toLowerCase(); const name = ALIASES[typed] ?? typed; const spec = SPEC[name]; if (!spec) return false; // other bots use the same prefix: stay quiet
   let rest = body.slice(head[0].length);
   const reply = (p) => msg.reply({ ...p, allowedMentions: { repliedUser: false } }).catch((e) => log.error('prefix reply failed', e));

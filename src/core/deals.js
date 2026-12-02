@@ -92,6 +92,20 @@ export class DealService extends EventEmitter {
     });
     return { deal: this.get(id), started: true };
   }
+  /** The server owner approves the release instead of the sender (for example when the sender refuses to release). Due immediately; the funds still go only to the receiver's confirmed address. */
+  ownerRelease(id, owner) {
+    const d = this.get(id);
+    if (!d) throw new DealError('Deal not found.');
+    if (d.status !== 'verification_pending' || d.escrow_status !== 'provider_confirmed') throw new DealError('Payment has not been confirmed by the provider yet.');
+    if (d.released_at) throw new DealError('This deal was already released.');
+    if (this.db.prepare('SELECT 1 FROM cancel_req WHERE deal_id=?').get(id)) throw new DealError('A cancel request is open. Finish or decline it before releasing.');
+    const at = new Date().toISOString();
+    this.db.tx(() => {
+      const r = this.db.prepare('UPDATE deals SET release_at=?, release_by=?, updated_at=? WHERE id=? AND released_at IS NULL').run(at, owner, now(), id);
+      if (r.changes) audit(this.db, { actor: owner, action: 'release.owner_override', dealId: id, detail: { previousRelease: d.release_by ?? null } });
+    });
+    return this.get(id);
+  }
   cancelRelease(id, user) {
     const d = this.get(id);
     if (!d?.release_at) throw new DealError('No release is pending.');
