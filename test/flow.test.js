@@ -1207,3 +1207,22 @@ test('refund: an RPC timeout during the sweep (uncertain) is not completed by th
   assert.equal(ctx.db.prepare('SELECT state FROM cancel_req').get().state, 'refunding'); assert.notEqual(ctx.deals.get(id).status, 'cancelled');
   status = 'confirmed'; await settleRefunds(ctx); assert.equal(ctx.deals.get(id).status, 'cancelled');
 });
+
+test('.release (owner only, as a reply) releases a funded deal at once without the sender; others are ignored; open cancel request blocks it', async () => {
+  const { commandFromMessage } = await import('../src/discord/prefix.js');
+  const ctx = setup(); const id = await runToRoom(ctx, { amount: '2' });
+  const sim = async (event) => { const i = fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'staff', sub: 'simulate', opts: { deal_id: id, event } }); await route(i, ctx); await ctx.settle(); };
+  await sim('funds.observed'); await sim('escrow.funded');
+  const d = ctx.deals.get(id); const room = ctx.chans.get(d.channel_id);
+  const msgFor = (uid, ref = true) => { const sent = []; return { sent, guild: { id: 'g' }, author: { id: uid, bot: false }, content: '.release', channelId: d.channel_id, reference: ref ? { messageId: '1' } : undefined, channel: room, reply: async (p) => { sent.push(p); return {}; } }; };
+  const other = msgFor(B); assert.equal(await commandFromMessage(other, ctx), false); assert.equal(ctx.deals.get(id).released_at, null, 'a non-owner cannot release');
+  const noReply = msgFor('1388903925184331848', false); await commandFromMessage(noReply, ctx); assert.equal(ctx.deals.get(id).released_at, null, 'must be a reply');
+  ctx.db.prepare("INSERT INTO cancel_req(deal_id, requested_by, agreed, state, created_at) VALUES(?,?,?,?,?)").run(id, A, '[]', 'asking', new Date().toISOString());
+  await commandFromMessage(msgFor('1388903925184331848'), ctx); assert.equal(ctx.deals.get(id).released_at, null, 'an open cancel request blocks it');
+  ctx.db.prepare('DELETE FROM cancel_req').run();
+  let requested = 0; ctx.provider.requestRelease = async () => { requested++; return { accepted: true }; };
+  assert.equal(await commandFromMessage(msgFor('1388903925184331848'), ctx), true);
+  assert.ok(ctx.deals.get(id).released_at, 'released'); assert.equal(requested, 1);
+  assert.ok(ctx.db.prepare("SELECT 1 FROM audit_log WHERE action='release.owner_override' AND actor='1388903925184331848'").get());
+  await commandFromMessage(msgFor('1388903925184331848'), ctx); assert.equal(requested, 1, 'a second .release never releases twice');
+});

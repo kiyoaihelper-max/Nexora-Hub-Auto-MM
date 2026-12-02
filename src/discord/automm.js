@@ -422,6 +422,18 @@ export async function releaseCancel(i, ctx, id) {
   clearTimeout(timers.get(id)); timers.delete(id);
   return i.update({ content: `Release cancelled by <@${i.user.id}>.`, embeds: [], components: [], allowedMentions: { parse: [] } });
 }
+/** `.release` as a reply in a deal room, owner only: releases the deal now, without the sender's click or the countdown. */
+export async function ownerReleaseFromMessage(msg, ctx) {
+  const d = ctx.db.prepare("SELECT * FROM deals WHERE channel_id=? AND status='verification_pending'").get(msg.channelId);
+  if (!d) throw new UserError('This is not an open deal room with confirmed payment.');
+  if (!msg.reference?.messageId) throw new UserError('Reply to the release message with `.release`.');
+  await locked(ctx, d.id, async () => ctx.deals.ownerRelease(d.id, msg.author.id));
+  clearTimeout(timers.get(d.id)); timers.delete(d.id);
+  const r = await fireRelease(ctx, d.id);
+  if (r !== 'sent') throw new UserError('The release did not go through. Check the deal and try again.');
+  await rooms.refreshStatus(ctx, ctx.deals.get(d.id));
+  await msg.channel.send(ui.asCard({ content: `<@${d.receiver_id}>`, embeds: [ui.base(ctx.cfg, 'Released by the server owner', `<@${msg.author.id}> approved this release.\n\n<@${d.receiver_id}>, send your **${d.asset} address** in this room to receive the funds.`)], allowedMentions: { users: [d.receiver_id] } })).catch(() => {});
+}
 const timers = new Map();
 export function armRelease(ctx, id) {
   const d = ctx.deals.get(id); if (!d?.release_at) return;
