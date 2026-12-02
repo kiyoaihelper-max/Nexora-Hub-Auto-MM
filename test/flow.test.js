@@ -1226,3 +1226,12 @@ test('.release (owner only, as a reply) releases a funded deal at once without t
   assert.ok(ctx.db.prepare("SELECT 1 FROM audit_log WHERE action='release.owner_override' AND actor='1388903925184331848'").get());
   await commandFromMessage(msgFor('1388903925184331848'), ctx); assert.equal(requested, 1, 'a second .release never releases twice');
 });
+
+test('close request: staff and the owner can press Agree to close even though they are not a trader; a random user is still refused and audited', async () => {
+  const ctx = setup(); const { d } = await (async () => { const id = await runToRoom(ctx, { amount: '2' }); return { d: ctx.deals.get(id) }; })(); const id = d.id;
+  await click(ctx, B, `nx:am-close:${id}`);
+  assert.match(text(await click(ctx, RND, `nx:am-closeyes:${id}`)), /Only the two traders/);
+  assert.ok(ctx.db.prepare("SELECT 1 FROM audit_log WHERE action='permission.denied' AND actor=?").get(RND));
+  const i = fake(ctx, 'btn', ADM, { roles: [ROLE.adm], customId: `nx:am-closeyes:${id}`, channel: ctx.chans.get(ctx.room) }); await route(i, ctx);
+  assert.match(text(i), /Deal closed/); assert.equal(ctx.deals.get(id).status, 'cancelled');
+});
