@@ -366,16 +366,23 @@ export async function closeDeal(i, ctx, id, { staffCan }) {
   }
   return performClose(i, ctx, d, false);
 }
-export async function closeYes(i, ctx, id) {
+export async function closeYes(i, ctx, id, { staffCan = () => false } = {}) {
   const d = load(ctx, id); const req = ctx.db.prepare('SELECT * FROM close_req WHERE deal_id=?').get(id);
-  if (!ctx.deals.isParty(d, i.user.id)) throw new UserError('Only the two traders in this deal can do that.');
+  if (!ctx.deals.isParty(d, i.user.id)) {
+    if (req && staffCan('dispute.review')) return performClose(i, ctx, d, false); // staff and the owner can close a deal they are not part of, same as the Close button
+    audit(ctx.db, { category: 'security', actor: i.user.id, action: 'permission.denied', dealId: id, detail: { where: 'am-closeyes', parties: [d.party_a, d.party_b ?? null] } });
+    throw new UserError('Only the two traders in this deal can do that.');
+  }
   if (!req) throw new UserError('There is no open close request.');
   if (req.requested_by === i.user.id) throw new UserError('You already asked to close. The other trader must agree.');
   return performClose(i, ctx, d, true);
 }
-export async function closeNo(i, ctx, id) {
+export async function closeNo(i, ctx, id, { staffCan = () => false } = {}) {
   const d = load(ctx, id); const req = ctx.db.prepare('SELECT * FROM close_req WHERE deal_id=?').get(id);
-  if (!ctx.deals.isParty(d, i.user.id)) throw new UserError('Only the two traders in this deal can do that.');
+  if (!ctx.deals.isParty(d, i.user.id) && !(req && staffCan('dispute.review'))) {
+    audit(ctx.db, { category: 'security', actor: i.user.id, action: 'permission.denied', dealId: id, detail: { where: 'am-closeno', parties: [d.party_a, d.party_b ?? null] } });
+    throw new UserError('Only the two traders in this deal can do that.');
+  }
   if (!req) throw new UserError('There is no open close request.');
   ctx.db.prepare('DELETE FROM close_req WHERE deal_id=?').run(id);
   audit(ctx.db, { actor: i.user.id, action: 'close.declined', dealId: id, detail: {} });
