@@ -44,6 +44,7 @@ export const SPEC = {
   welcome: { desc: 'Post a welcome message preview', args: [] },
   fees: { desc: 'Post the fee explanation panel', args: [] },
   rules: { desc: 'Post the server rules', args: [] },
+  tos: { desc: 'Post the Terms of Service in this channel', args: [], textOnly: true },
   trustpanel: { desc: 'Post the trust system panel', args: [], textOnly: true },
   status: { desc: 'Post the Status Rewards panel', args: [] },
   synctrust: { desc: 'Give every member the role for their trust tier now', args: [], textOnly: true },

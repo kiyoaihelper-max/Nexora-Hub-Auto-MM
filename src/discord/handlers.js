@@ -6,6 +6,7 @@ import { addVouch } from '../core/vouches.js';
 import { audit, dealHistory, staffActivity, verifyAuditChain } from '../core/audit.js';
 import { welcomePayload } from './welcome.js';
 import { rulesPayloads } from './rules.js';
+import { tosPayloads } from './tos.js';
 import { userStats } from '../core/stats.js';
 import * as act from '../core/activity.js';
 import { staffRole, can, CAPS, LEVELS } from '../core/permissions.js';
@@ -370,6 +371,12 @@ const commands = {
     for (const p of rulesPayloads()) await target.send(p);
     audit(ctx.db, { category: 'staff', actor: i.user.id, action: 'rules.posted', detail: { staff: true, channel: target.id } });
     return say(ctx, i, 'Rules posted', `Posted in <#${target.id}>.`);
+  },
+  async tos(i, ctx) {
+    need(i, ctx, 'panel.post');
+    for (const p of tosPayloads()) await i.channel.send(p);
+    audit(ctx.db, { category: 'staff', actor: i.user.id, action: 'tos.posted', detail: { staff: true, channel: i.channel.id } });
+    return say(ctx, i, 'Terms posted', `Posted in <#${i.channel.id}>.`);
   },
   async supportpanel(i, ctx) {
     need(i, ctx, 'panel.post');

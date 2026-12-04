@@ -444,6 +444,16 @@ test('rules: staff-only, posted to the rules channel as embeds within Discord li
   for (const p of sent) { assert.ok(p.components.length <= 10); const t = (JSON.stringify(p.components.map((c) => c.toJSON())).match(/"content":"(?:[^"\\]|\\.)*"/g) ?? []).join('').length; assert.ok(t <= 4000, `text ${t}`); }
 });
 
+test('tos: staff-only, posted in the current channel as cards within Discord limits', async () => {
+  const ctx = setup(); const ch = { id: 'tosch', sent: [], async send(p) { this.sent.push(p); } }; ctx.chans.set('tosch', ch);
+  const deny = fake(ctx, 'cmd', RND, { command: 'tos', channel: ch }); await route(deny, ctx); assert.match(text(deny), /do not have permission/); assert.equal(ch.sent.length, 0);
+  await route(fake(ctx, 'cmd', ADM, { roles: [ROLE.adm], command: 'tos', channel: ch }), ctx);
+  assert.ok(ch.sent.length >= 2);
+  const all = JSON.stringify(ch.sent.map((p) => p.components.map((c) => c.toJSON())));
+  assert.match(all, /Your right to report/); assert.match(all, /Disputes/);
+  for (const p of ch.sent) { assert.ok(p.components.length <= 10); const n = (JSON.stringify(p.components.map((c) => c.toJSON())).match(/"content":"(?:[^"\\]|\\.)*"/g) ?? []).join('').length; assert.ok(n <= 4000, `text ${n}`); }
+});
+
 test('every step posts a NEW message that pings the right person, and the previous one is deleted', async () => {
   const ctx = setup(); const { d } = await startDeal(ctx); const id = d.id; const ch = ctx.chans.get(ctx.room);
   const live = () => [...ch.msgs.values()].filter((m) => m.id === ctx.deals.get(id).status_message_id);
