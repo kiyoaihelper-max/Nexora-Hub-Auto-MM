@@ -324,7 +324,7 @@ export class EvmWallet {
       if (stored) { log.warn('evm payout: legs are stored; #track continues them', { deal: d.id, err: String(e?.message ?? e).slice(0, 200) }); return; }
       this.db.prepare("UPDATE xwallet SET payout_state=?, payout_error=? WHERE family='evm' AND deal_id=?").run(prev, String(e.message ?? e).slice(0, 300), d.id); // nothing was signed or sent: safe to try again
       audit(this.db, { category: 'provider', actor: 'evm-wallet', action: 'payout.failed', dealId: d.id, detail: { error: String(e.message ?? e).slice(0, 300) } });
-      log.error('evm payout failed (will retry)', { deal: d.id, err: String(e.message ?? e) });
+      log.error(`evm payout failed (will retry): ${String(e.message ?? e).slice(0, 200)}`, { deal: d.id });
     }
   }
 

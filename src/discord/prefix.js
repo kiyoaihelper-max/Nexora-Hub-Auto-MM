@@ -145,7 +145,7 @@ export async function commandFromMessage(msg, ctx) {
   if (head[1].toLowerCase() === 'release') { // owner-only manual release, as a reply to the release message; anyone else gets no answer (other bots share the prefix)
     if (!(ctx.cfg.ownerUserIds ?? []).includes(msg.author.id)) return false;
     try { await ownerReleaseFromMessage(msg, ctx); }
-    catch (e) { const t = e instanceof UserError || e?.name === 'DealError' ? e.message : (log.error('owner release failed', e), 'Something went wrong on our side.'); await msg.reply({ embeds: [ui.errorEmbed(ctx.cfg, t)], allowedMentions: { repliedUser: false } }).catch(() => {}); }
+    catch (e) { const t = e instanceof UserError || e?.name === 'DealError' ? e.message : (log.error(`owner release failed: ${e?.message ?? e}`, e), 'Something went wrong on our side.'); await msg.reply({ embeds: [ui.errorEmbed(ctx.cfg, t)], allowedMentions: { repliedUser: false } }).catch(() => {}); }
     return true;
   }
   const typed = head[1].toLowerCase(); const name = ALIASES[typed] ?? typed; const spec = SPEC[name]; if (!spec) return false; // other bots use the same prefix: stay quiet
