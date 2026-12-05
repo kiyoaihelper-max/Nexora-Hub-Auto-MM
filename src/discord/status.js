@@ -159,7 +159,7 @@ export async function sweepRooms(ctx) {
     }
   } finally { sweeping = false; }
 }
-const say = (ctx, ch, title, text, extra = {}) => ch?.send(ui.asCard({ embeds: [ui.base(ctx.cfg, title, text)], allowedMentions: { users: extra.ping ? [extra.ping] : [] }, content: extra.ping ? `<@${extra.ping}>` : undefined })).catch(() => {});
+const say = (ctx, ch, title, text, extra = {}) => ch?.send(ui.asCard({ embeds: [ui.base(ctx.cfg, title, text)], allowedMentions: { parse: [] }, content: extra.ping ? `<@${extra.ping}>` : undefined })).catch(() => {});
 
 export async function payout(i, ctx) {
   const ltc = ctx.provider?.ltc;
@@ -185,7 +185,7 @@ export async function payout(i, ctx) {
   }
   ctx.db.prepare('UPDATE status_payouts SET room_id=? WHERE id=?').run(room.id, r.id);
   audit(ctx.db, { category: 'status', actor: i.user.id, action: 'status.payout.requested', detail: { id: r.id, cents: r.cents, room: room.id } });
-  await room.send(ui.asCard({ content: `<@${i.user.id}>`, embeds: [ui.base(ctx.cfg, `<:lock:1575100909191430197> Status payout #${r.id}`, `You are claiming **${earn.usd(r.cents)}**.\n\n**Send your Litecoin (LTC) address** in this channel. I will ask you to confirm it, then send the payment.\n\n**Payments cannot be reversed.** Double-check the address.`)], components: ui.earnRoomButtons(r.id), allowedMentions: { users: [i.user.id] } }, { thumb: 'https://cdn.discordapp.com/emojis/1575122530015125585.png?size=128' })).catch((e) => log.error('payout intro failed', e));
+  await room.send(ui.asCard({ content: `<@${i.user.id}>`, embeds: [ui.base(ctx.cfg, `<:lock:1575100909191430197> Status payout #${r.id}`, `You are claiming **${earn.usd(r.cents)}**.\n\n**Send your Litecoin (LTC) address** in this channel. I will ask you to confirm it, then send the payment.\n\n**Payments cannot be reversed.** Double-check the address.`)], components: ui.earnRoomButtons(r.id), allowedMentions: { parse: [] } }, { thumb: 'https://cdn.discordapp.com/emojis/1575122530015125585.png?size=128' })).catch((e) => log.error('payout intro failed', e));
   return i.editReply(ui.asCard({ embeds: [ui.base(ctx.cfg, 'Ticket opened', `Your payout request is open in <#${room.id}>. Send your LTC address there.`)] }));
 }
 
@@ -198,7 +198,7 @@ export async function addressFromMessage(msg, ctx) {
   try {
     const addr = V.payoutAddress('LTC', 'litecoin', raw);
     try { ctx.provider.ltc.validateAddress(addr); } catch (e) { throw new UserError(e.message); }
-    await msg.channel.send(ui.asCard({ content: `<@${r.user_id}>`, embeds: [ui.base(ctx.cfg, 'Confirm your address', `**Payout address (LTC):**\n\`${addr}\`\n\n**Amount:** **${earn.usd(r.cents)}** in LTC at today's rate.\n**Payments cannot be reversed.** Confirm only if this is your own address.`)], components: ui.earnAddrButtons(r.id, addr), allowedMentions: { users: [r.user_id] } }));
+    await msg.channel.send(ui.asCard({ content: `<@${r.user_id}>`, embeds: [ui.base(ctx.cfg, 'Confirm your address', `**Payout address (LTC):**\n\`${addr}\`\n\n**Amount:** **${earn.usd(r.cents)}** in LTC at today's rate.\n**Payments cannot be reversed.** Confirm only if this is your own address.`)], components: ui.earnAddrButtons(r.id, addr), allowedMentions: { parse: [] } }));
     await msg.delete().catch(() => {});
   } catch (e) {
     if (e instanceof UserError || e?.name === 'ValidationError' || e?.constructor?.name === 'ValidationError') await msg.reply({ content: `${e.message} Send your LTC address again.`, allowedMentions: { repliedUser: false } }).catch(() => {});

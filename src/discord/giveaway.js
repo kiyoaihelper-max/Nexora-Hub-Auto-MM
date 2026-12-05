@@ -20,7 +20,7 @@ async function announce(ctx, g, { rerolled = false } = {}) {
   const text = g.winner_id
     ? `${rerolled ? 'New winner' : 'Congratulations'} <@${g.winner_id}>! You won **${g.prize}**. The winner was picked at random.`
     : `Nobody entered the giveaway for **${g.prize}**, so there is no winner.`;
-  await ch.send({ content: text, allowedMentions: { users: g.winner_id ? [g.winner_id] : [] }, ...(g.message_id ? { reply: { messageReference: g.message_id, failIfNotExists: false } } : {}) }).catch((e) => log.error('giveaway announce failed', e));
+  await ch.send({ content: text, allowedMentions: { parse: [], repliedUser: false }, ...(g.message_id ? { reply: { messageReference: g.message_id, failIfNotExists: false } } : {}) }).catch((e) => log.error('giveaway announce failed', e));
 }
 
 const usesByInviter = (invites) => {
