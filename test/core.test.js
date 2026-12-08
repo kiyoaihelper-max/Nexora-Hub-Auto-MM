@@ -229,3 +229,12 @@ test('fee maths', async () => {
   assert.deepEqual(calcTotals('100.00', '2', 'split'), { fee: '2.00', send: '101.00', receive: '99.00' });
   assert.deepEqual(calcTotals('20.00', '0'), { fee: '0.00', send: '20.00', receive: '20.00' });
 });
+
+test('deal cap: 0, none or unlimited removes the limit; a number sets it; a typo falls back to 100', () => {
+  const base = { NEXORA_MODE: 'demo' };
+  assert.equal(loadConfig({ ...base, MAX_DEAL_USD: '0' }).maxDealUsd, Infinity);
+  assert.equal(loadConfig({ ...base, MAX_DEAL_USD: 'none' }).maxDealUsd, Infinity);
+  assert.equal(loadConfig({ ...base, LTC_MAX_DEAL_USD: 'unlimited' }).maxDealUsd, Infinity);
+  assert.equal(loadConfig({ ...base, MAX_DEAL_USD: '900000' }).maxDealUsd, 900000);
+  assert.equal(loadConfig({ ...base, MAX_DEAL_USD: 'abc' }).maxDealUsd, 100);
+});

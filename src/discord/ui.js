@@ -772,7 +772,7 @@ export function feesPanelPayload(cfg) {
   const gallery = () => new MediaGalleryBuilder().addItems({ media: { url: 'attachment://line.png' } });
   const free = `### <:checkmark:1575069601312808970> LTC, ETH AND SOL\n**No fee at all** and **no deal limit**. Trade any amount.`;
   const stable = Number(f.usd) || Number(f.percent)
-    ? `### <:Simbol_de_dolar_blau_neo_metalli:1575122530015125585> STABLECOINS (${paid})\n**Up to ${m(f.threshold)}:** free\n**Over ${m(f.threshold)}:** flat **${m(flat)}**\n**Over ${m(f.percentOver)}:** **${pct}%** of the deal\nStablecoin deals are limited to **${m(cap)}**.`
+    ? `### <:Simbol_de_dolar_blau_neo_metalli:1575122530015125585> STABLECOINS (${paid})\n**Up to ${m(f.threshold)}:** free\n**Over ${m(f.threshold)}:** flat **${m(flat)}**\n**Over ${m(f.percentOver)}:** **${pct}%** of the deal\n${Number.isFinite(cap) ? `Stablecoin deals are limited to **${m(cap)}**.` : 'No deal limit.'}`
     : '';
   const box = new ContainerBuilder().setAccentColor(BLUE)
     .addSectionComponents(new SectionBuilder()

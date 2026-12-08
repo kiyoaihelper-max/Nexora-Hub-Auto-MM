@@ -14,6 +14,8 @@ export function loadConfig(e = env) {
     if (!Number.isFinite(n) || n < min || n > max) { const w = `${name}="${String(raw).slice(0, 20)}" is not a valid number (allowed ${min} to ${max}); using the default ${def}.`; if (!warnings.includes(w)) warnings.push(w); return def; }
     return n;
   };
+  // Deal cap in USD: 0 or "none" = no limit (Infinity); otherwise 1 to 1,000,000. A typo falls back to 100.
+  const cap = (name) => { const raw = String(e[name] ?? '').trim().toLowerCase(); if (raw === 'none' || raw === 'unlimited' || raw === '0') return Infinity; const n = num(name, 100, 1, 1e6); return n; };
   const payDaily = num('STATUS_PAY_DAILY', 0.2, 0, 100);
   const requestedMode = (e.NEXORA_MODE || 'demo').toLowerCase();
   let mode = 'demo';
@@ -68,10 +70,10 @@ export function loadConfig(e = env) {
       treasury: e.LTC_TREASURY_ADDRESS?.trim() || null,
       confirmations: Math.floor(num('LTC_CONFIRMATIONS', 2, 1, 100)),
       payoutConfirmations: Math.floor(num('PAYOUT_CONFIRMATIONS', 1, 1, 100)), // the payout transaction needs this many confirmations before the deal counts as completed (same for LTC, EVM and SOL)
-      maxDealUsd: num('LTC_MAX_DEAL_USD', 100, 1, 1e6),
+      maxDealUsd: cap('LTC_MAX_DEAL_USD'),
       tolerance: num('LTC_UNDERPAY_TOLERANCE', 0.005, 0, 0.1),
     },
-    maxDealUsd: e.MAX_DEAL_USD ? num('MAX_DEAL_USD', 100, 1, 1e6) : num('LTC_MAX_DEAL_USD', 100, 1, 1e6),
+    maxDealUsd: e.MAX_DEAL_USD ? cap('MAX_DEAL_USD') : cap('LTC_MAX_DEAL_USD'),
     coins: { enabled: list(e.ENABLED_COINS || 'LTC').map((x) => x.toUpperCase()) }, // panel keys, e.g. LTC,ETH,USDT-ERC20,USDC-ERC20,USDT-BEP20,SOL
     evm: { treasury: e.EVM_TREASURY_ADDRESS?.trim() || null, tolerance: num('LTC_UNDERPAY_TOLERANCE', 0.005, 0, 0.1),
       conf: { ethereum: Math.floor(num('ETH_CONFIRMATIONS', 6, 1, 500)), bsc: Math.floor(num('BSC_CONFIRMATIONS', 15, 1, 500)) },
